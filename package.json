@@ -10,7 +10,11 @@
     "db:migrate": "tsx --env-file=.env scripts/db.ts migrate",
     "db:seed": "tsx --env-file=.env scripts/db.ts seed",
     "sync": "tsx --env-file=.env scripts/sync.ts",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit && tsc --noEmit -p tsconfig.scripts.json",
+    "dev:worker": "tsx watch --env-file=.env src/worker.ts",
+    "start:worker": "node --env-file=.env dist/worker.js",
+    "webhooks:forward": "tsx --env-file=.env scripts/smee.ts",
+    "webhook:test": "tsx --env-file=.env scripts/webhook-test.ts"
   },
   "keywords": [],
   "author": "",
