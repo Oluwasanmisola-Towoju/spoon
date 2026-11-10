@@ -13,7 +13,7 @@ const envSchema = z.object({
         .string()
         .optional()
         .transform((value) => value || undefined),
-    REDIS_URL: z.string().url(),
+    REDIS_URL: z.string().url().default("redis://localhost:6379"),
     GITHUB_WEBHOOK_SECRET: z
         .string()
         .optional()
@@ -31,5 +31,4 @@ if (!parsed.success) {
     console.error(parsed.error.flatten().fieldErrors);
     process.exit(1);
 }
-
 export const env = parsed.data;
