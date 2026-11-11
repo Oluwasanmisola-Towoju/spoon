@@ -1,6 +1,12 @@
 import type pg from "pg";
 
 export async function seed(pool: pg.Pool): Promise<void> {
+    await pool.query(
+        `DELETE FROM repositories
+         WHERE lower(owner) = lower($1) AND lower(name) = lower($2) AND github_id <> $3`,
+        ["octocat", "hello-world", 1000]
+    );
+
     const repo = await pool.query<{ id: string }>(
         `INSERT INTO repositories (github_id, owner, name)
         VALUES (1000, 'octocat', 'hello-world')
