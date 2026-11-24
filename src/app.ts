@@ -1,11 +1,19 @@
 import Fastify, { FastifyError, type FastifyInstance } from 'fastify';
 import { env } from "./config/env.js";
-import dbPlugin from "./plugins/db.js"
+import dbPlugin from "./plugins/db.js";
+import queuePlugin from "./plugins/queue.js";
+import webhookRoutes from "./routes/webhook.js";
 import widgetRoutes from './routes/widget.js';
 import healthRoutes from './routes/health.js';
+import type { WebhookJob } from "./types/webhook.js";
 
+// tests can now swap out the queue and secret, real runs pass nothing and get the real Redis queue and secret
+export interface BuildOptions {
+  enqueueWebHook?: (job: WebhookJob) => Promise<void>;
+  webhookSecret?: string | undefined;
+}
 
-export async function buildApp(): Promise<FastifyInstance> {
+export async function buildApp(options: BuildOptions = {}): Promise<FastifyInstance> {
     const app = Fastify({
         logger:
             env.NODE_ENV === "development"
@@ -28,8 +36,13 @@ export async function buildApp(): Promise<FastifyInstance> {
 
     // register routes for attaching plugins
     await app.register(dbPlugin);
+    await app.register(queuePlugin, { enqueue: options.enqueueWebHook });
     await app.register(healthRoutes);
     await app.register(widgetRoutes);
+
+    // webhookSecret in options allows tests to bypass by simulating a silent replace
+    const webhookSecret = "webhookSecret" in options ? options.webhookSecret : env.GITHUB_WEBHOOK_SECRET;
+    await app.register(webhookRoutes, { secret: webhookSecret });
 
     return app;
 }
