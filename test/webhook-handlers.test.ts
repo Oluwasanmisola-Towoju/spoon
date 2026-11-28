@@ -1,0 +1,119 @@
+import pg from "pg";
+import { beforeAll, afterAll, afterEach, describe, it, expect } from "vitest";
+import { env } from "../src/config/env.js";
+import { migrate } from "../src/db/migrate.js";
+import { PermanentWebhookError, processWebhook } from "../src/services/webhook-handlers.js";
+import { getWidgetData } from "../src/services/widget-data.js";
+import { DEMO_REPO, forkEvent, pullRequestEvent } from "./fixtures/webhook.js";
+
+const pool = new pg.Pool({ connectionString: env.DATABASE_URL });
+
+beforeAll(async () => {
+  await migrate(pool);
+});
+// Deleting the repo cascades to its forks and pull requests.
+afterEach(async () => {
+  await pool.query("DELETE FROM repositories WHERE github_id = $1", [DEMO_REPO.id]);
+  await pool.query("DELETE FROM webhook_deliveries WHERE delivery_id LIKE 'handler-test-%'");
+});
+afterAll(async () => {
+  await pool.end();
+});
+
+let counter = 0;
+// Run an event through the same function the worker uses.
+async function run(event: string, payload: unknown) {
+  const deliveryId = `handler-test-${++counter}`;
+  await pool.query("INSERT INTO webhook_deliveries (delivery_id, event) VALUES ($1, $2)", [deliveryId, event]);
+  const outcome = await processWebhook(pool, { deliveryId, event, payload });
+  return { outcome, deliveryId };
+}
+
+const prState = async () =>
+  (await pool.query("SELECT state, merged_at, title FROM pull_requests WHERE github_id = 7300001")).rows[0];
+
+describe("fork events", () => {
+  it("stores the repo, the person and the fork, and the widget shows them", async () => {
+    const { outcome, deliveryId } = await run("fork", forkEvent());
+    expect(outcome).toBe("stored fork");
+
+    const widget = await getWidgetData(pool, DEMO_REPO.owner, DEMO_REPO.name);
+    expect(widget?.forkCount).toBe(12); // taken from the payload's forks_count
+    expect(widget?.topForkers).toEqual([{ login: "new-forker", mergedPrCount: 0 }]);
+
+    // the delivery log records what happened
+    const log = await pool.query("SELECT outcome, processed_at FROM webhook_deliveries WHERE delivery_id = $1", [deliveryId]);
+    expect(log.rows[0].outcome).toBe("stored fork");
+    expect(log.rows[0].processed_at).not.toBeNull();
+  });
+
+  it("is safe to process twice", async () => {
+    await run("fork", forkEvent());
+    await run("fork", forkEvent());
+    const { rows } = await pool.query("SELECT count(*) AS n FROM forks WHERE github_id = 7200001");
+    expect(Number(rows[0].n)).toBe(1);
+  });
+});
+
+describe("pull_request events", () => {
+  it("tracks a PR from opened to merged", async () => {
+    await run("fork", forkEvent());
+    await run("pull_request", pullRequestEvent({ action: "opened" }));
+    expect((await prState()).state).toBe("open");
+
+    await run("pull_request", pullRequestEvent({ action: "closed", merged: true, updatedAt: "2026-04-02T00:00:00Z" }));
+    expect((await prState()).state).toBe("merged");
+
+    const widget = await getWidgetData(pool, DEMO_REPO.owner, DEMO_REPO.name);
+    expect(widget?.mergedPrTotal).toBe(1);
+    expect(widget?.topForkers[0]).toEqual({ login: "new-forker", mergedPrCount: 1 });
+  });
+
+  it("does not let an OLDER event overwrite a NEWER one (out-of-order delivery)", async () => {
+    // The "merged" event is processed first...
+    await run("pull_request", pullRequestEvent({ action: "closed", merged: true, updatedAt: "2026-04-02T00:00:00Z" }));
+    // ...then the "opened" event from before it arrives late.
+    await run("pull_request", pullRequestEvent({ action: "opened", title: "STALE TITLE", updatedAt: "2026-04-01T00:00:00Z" }));
+    const pr = await prState();
+    expect(pr.state).toBe("merged");
+    expect(pr.title).not.toBe("STALE TITLE");
+  });
+
+  it("records a PR that was closed without merging as closed", async () => {
+    await run("pull_request", pullRequestEvent({ action: "closed", closed: true, updatedAt: "2026-04-02T00:00:00Z" }));
+    expect((await prState()).state).toBe("closed");
+  });
+
+  it("keeps PRs whose fork was deleted", async () => {
+    const { outcome } = await run("pull_request", pullRequestEvent({ deletedFork: true }));
+    expect(outcome).toBe("stored pull request");
+  });
+
+  it("ignores PRs from branches inside the same repo", async () => {
+    const { outcome } = await run("pull_request", pullRequestEvent({ fromFork: false }));
+    expect(outcome).toBe("ignored: not from a fork");
+    expect(await prState()).toBeUndefined();
+  });
+
+  it("ignores PRs whose author account was deleted", async () => {
+    const { outcome } = await run("pull_request", pullRequestEvent({ deletedAuthor: true }));
+    expect(outcome).toBe("ignored: author account was deleted");
+  });
+
+  it("ignores actions that cannot change what we store", async () => {
+    const { outcome } = await run("pull_request", pullRequestEvent({ action: "labeled" }));
+    expect(outcome).toContain("not tracked");
+    expect(await prState()).toBeUndefined();
+  });
+});
+
+describe("other cases", () => {
+  it("ignores events we don't handle instead of failing", async () => {
+    const { outcome } = await run("star", { action: "created" });
+    expect(outcome).toContain("not handled");
+  });
+
+  it("throws a PERMANENT error for a malformed payload, so it won't be retried", async () => {
+    await expect(run("fork", { forkee: "nonsense" })).rejects.toBeInstanceOf(PermanentWebhookError);
+  });
+});
