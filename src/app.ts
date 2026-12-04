@@ -3,6 +3,8 @@ import { env } from "./config/env.js";
 import dbPlugin from "./plugins/db.js";
 import queuePlugin from "./plugins/queue.js";
 import webhookRoutes from "./routes/webhook.js";
+import widgetServicesPlugin from "./plugins/widget-service.js";
+import type { WidgetServices } from './plugins/widget-service.js';
 import widgetRoutes from './routes/widget.js';
 import healthRoutes from './routes/health.js';
 import type { WebhookJob } from "./types/webhook.js";
@@ -11,6 +13,7 @@ import type { WebhookJob } from "./types/webhook.js";
 export interface BuildOptions {
   enqueueWebHook?: (job: WebhookJob) => Promise<void>;
   webhookSecret?: string | undefined;
+  widgetServices?: WidgetServices;
 }
 
 export async function buildApp(options: BuildOptions = {}): Promise<FastifyInstance> {
@@ -38,6 +41,7 @@ export async function buildApp(options: BuildOptions = {}): Promise<FastifyInsta
     await app.register(dbPlugin);
     await app.register(queuePlugin, { enqueue: options.enqueueWebHook });
     await app.register(healthRoutes);
+    await app.register(widgetServicesPlugin, { services: options.widgetServices });
     await app.register(widgetRoutes);
 
     // webhookSecret in options allows tests to bypass by simulating a silent replace
