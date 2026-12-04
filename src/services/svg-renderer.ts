@@ -32,20 +32,20 @@ const THEMES: Record<ThemeName, Theme> = {
 
 // layouts
 const WIDTH = 495;
-const HEADER_BOTTOM = 108; 
-const FIRST_ROW_Y = 138; 
+const HEADER_BOTTOM = 108;
+const FIRST_ROW_Y = 138;
 const ROW_HEIGHT = 30;
 const FOOTER_SPACE = 28;
 const FONT = "'Sniglet', 'Segoe UI', Ubuntu, 'Helvetica Neue', Arial, sans-serif";
 
 // security on dynamic strings
 function escapeXml(value: string): string {
-  return value
-    .replace(/&/g, "&amp;")
-    .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;")
-    .replace(/"/g, "&quot;")
-    .replace(/'/g, "&#39;");
+    return value
+        .replace(/&/g, "&amp;")
+        .replace(/</g, "&lt;")
+        .replace(/>/g, "&gt;")
+        .replace(/"/g, "&quot;")
+        .replace(/'/g, "&#39;");
 }
 
 function formatCount(n: number): string {
@@ -60,20 +60,27 @@ function truncate(text: string, max: number): string {
 }
 
 // forker row draw
-function renderForkerRow(forker: Forker, index: number, t: Theme): string {
+function renderForkerRow(forker: Forker, index: number, t: Theme, avatar?: string): string {
     const y = FIRST_ROW_Y + index * ROW_HEIGHT;
     const initial = escapeXml(forker.login.charAt(0).toUpperCase());
     const login = escapeXml(truncate(forker.login, 26));
     const prLabel = `${forker.mergedPrCount} merged PR${forker.mergedPrCount === 1 ? "" : "s"}`;
 
-    return `
+    const badge = avatar
+        ? `
+    <clipPath id="avatar-clip-${index}"><circle cx="35" cy="${y - 5}" r="11"/></clipPath>
+    <image href="${avatar}" x="24" y="${y - 16}" width="22" height="22" clip-path="url(#avatar-clip-${index})" preserveAspectRatio="xMidYMid slice"/>
+    <circle cx="35" cy="${y - 5}" r="11" fill="none" stroke="${t.border}"/>`
+        : `
     <circle cx="35" cy="${y - 5}" r="11" fill="${t.accent}" fill-opacity="0.2"/>
-    <text x="35" y="${y - 1}" text-anchor="middle" font-size="12" font-weight="700" fill="${t.accent}">${initial}</text>
+    <text x="35" y="${y - 1}" text-anchor="middle" font-size="12" font-weight="700" fill="${t.accent}">${initial}</text>`;
+
+    return `${badge}
     <text x="56" y="${y}" font-size="14" fill="${t.text}">@${login}</text>
     <text x="470" y="${y}" text-anchor="end" font-size="13" fill="${t.muted}">${prLabel}</text>`;
 }
 
-export function renderWidget(data: WidgetData, themeName: ThemeName = "dark"): string {
+export function renderWidget(data: WidgetData, themeName: ThemeName = "dark", avatars: ReadonlyMap<string, string> = new Map()): string {
     const t = THEMES[themeName];
     const rowCount = data.topForkers.length;
 
@@ -84,9 +91,9 @@ export function renderWidget(data: WidgetData, themeName: ThemeName = "dark"): s
     const title = escapeXml(truncate(`${data.owner}/${data.repo}`, 34));
 
     const rows =
-    rowCount > 0
-        ? data.topForkers.map((f, i) => renderForkerRow(f, i, t)).join("")
-        : `<text x="25" y="${FIRST_ROW_Y}" font-size="14" fill="${t.muted}">No forks yet. Be the first!</text>`;
+        rowCount > 0
+            ? data.topForkers.map((f, i) => renderForkerRow(f, i, t, avatars.get(f.login))).join("")
+            : `<text x="25" y="${FIRST_ROW_Y}" font-size="14" fill="${t.muted}">No forks yet. Be the first!</text>`;
 
     // role="img" plus <title> gives screen readers a description of the card.
     return `<svg xmlns="http://www.w3.org/2000/svg" width="${WIDTH}" height="${height}" viewBox="0 0 ${WIDTH} ${height}" role="img" aria-label="Fork stats for ${title}" font-family="${FONT}">
