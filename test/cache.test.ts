@@ -1,0 +1,114 @@
+// test/cache.test.ts
+import { describe, expect, it } from "vitest";
+import type { Redis } from "ioredis";
+import { SwrCache } from "../src/services/cache.js";
+import { AvatarService } from "../src/services/avatars.js";
+
+// A fake Redis with only the two methods SwrCache uses. The cast is the
+// honest way to say "this is not a full Redis, and the cache doesn't need one".
+function fakeRedis() {
+  const store = new Map<string, string>();
+  const redis = {
+    get: async (key: string) => store.get(key) ?? null,
+    set: async (key: string, value: string) => {
+      store.set(key, value);
+      return "OK";
+    },
+  } as unknown as Redis;
+  return { redis, store };
+}
+
+// Lets any background promise settle before we assert on what it did.
+const flush = () => new Promise((resolve) => setImmediate(resolve));
+
+describe("SwrCache", () => {
+  it("computes on a miss, then serves the stored value while fresh", async () => {
+    const { redis } = fakeRedis();
+    const cache = new SwrCache(redis, { freshSeconds: 1800, keepSeconds: 86400 });
+    let calls = 0;
+    const loader = async () => ++calls;
+
+    expect(await cache.get("k", loader)).toBe(1);
+    expect(await cache.get("k", loader)).toBe(1); // fresh: loader not run again
+    expect(calls).toBe(1);
+  });
+
+  it("serves the old value when stale and refreshes in the background", async () => {
+    const { redis } = fakeRedis();
+    let clock = 0;
+    const cache = new SwrCache(redis, {
+      freshSeconds: 1800,
+      keepSeconds: 86400,
+      now: () => clock,
+    });
+    let calls = 0;
+    const loader = async () => ++calls;
+
+    await cache.get("k", loader); // stores 1 at time 0
+    clock = 1801 * 1000; // jump just past 30 minutes
+
+    expect(await cache.get("k", loader)).toBe(1); // old value, instantly
+    await flush(); // let the background refresh finish
+    expect(calls).toBe(2);
+    expect(await cache.get("k", loader)).toBe(2); // now the new value
+  });
+
+  it("starts only one refresh for many simultaneous stale requests", async () => {
+    const { redis } = fakeRedis();
+    let clock = 0;
+    const cache = new SwrCache(redis, {
+      freshSeconds: 10,
+      keepSeconds: 100,
+      now: () => clock,
+    });
+    let calls = 0;
+    const loader = async () => ++calls;
+
+    await cache.get("k", loader);
+    clock = 20_000;
+    await Promise.all([cache.get("k", loader), cache.get("k", loader), cache.get("k", loader)]);
+    await flush();
+    expect(calls).toBe(2); // 1 initial + exactly 1 refresh, not 3
+  });
+
+  it("still works when Redis is down", async () => {
+    const broken = {
+      get: async () => {
+        throw new Error("redis down");
+      },
+      set: async () => {
+        throw new Error("redis down");
+      },
+    } as unknown as Redis;
+    const cache = new SwrCache(broken, { freshSeconds: 1800, keepSeconds: 86400 });
+
+    expect(await cache.get("k", async () => "computed")).toBe("computed");
+  });
+});
+
+describe("AvatarService", () => {
+  // A pretend avatar download that returns a tiny PNG-typed response.
+  const okFetch = (async () =>
+    new Response(new Uint8Array([1, 2, 3]), {
+      status: 200,
+      headers: { "content-type": "image/png" },
+    })) as unknown as typeof fetch;
+
+  it("returns a base64 data URI for a valid avatar", async () => {
+    const { redis } = fakeRedis();
+    const cache = new SwrCache(redis, { freshSeconds: 1800, keepSeconds: 86400 });
+    const avatars = new AvatarService(cache, okFetch);
+
+    expect(await avatars.getDataUri("octocat")).toBe("data:image/png;base64,AQID");
+  });
+
+  it("returns null for failures and for names that are not valid logins", async () => {
+    const { redis } = fakeRedis();
+    const cache = new SwrCache(redis, { freshSeconds: 1800, keepSeconds: 86400 });
+    const failing = (async () => new Response("no", { status: 404 })) as unknown as typeof fetch;
+    const avatars = new AvatarService(cache, failing);
+
+    expect(await avatars.getDataUri("ghost-user")).toBeNull(); // 404 from GitHub
+    expect(await avatars.getDataUri("dependabot[bot]")).toBeNull(); // rejected before any request
+  });
+});
