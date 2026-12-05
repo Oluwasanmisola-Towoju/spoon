@@ -39,4 +39,22 @@ describe("renderWidget", () => {
     const svg = renderWidget(makeData());
     expect(svg).toContain("1 merged PR<");
   });
+
+  it("draws a clipped picture when an avatar is supplied, and the initial otherwise", () => {
+    const data = {
+      owner: "spoon-demo",
+      repo: "hello-world",
+      forkCount: 2,
+      mergedPrTotal: 1,
+      topForkers: [
+        { login: "alice", mergedPrCount: 1 },
+        { login: "bob", mergedPrCount: 0 },
+      ],
+    };
+    const svg = renderWidget(data, "dark", new Map([["alice", "data:image/png;base64,AQID"]]));
+
+    expect(svg).toContain('<image href="data:image/png;base64,AQID"'); // alice has a picture
+    expect(svg).toContain(">B</text>"); // bob falls back to his initial
+    expect(svg).not.toContain(">A</text>"); // alice's initial is replaced
+  });
 });
