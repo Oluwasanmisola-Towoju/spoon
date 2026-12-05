@@ -85,4 +85,26 @@ describe("GET /widget/:owner/:repo", () => {
     expect(res.statusCode).toBe(400);
     await app.close();
   });
+
+  it("goes through the cache with a per-repo key, and never caches a 404", async () => {
+    const keys: string[] = [];
+    const app = await buildApp({
+      widgetServices: {
+        // Records the key, then just runs the loader (a cache that never stores).
+        cache: { get: (key, loader) => (keys.push(key), loader()) },
+        avatars: { getMany: async () => new Map() },
+      },
+    });
+
+    const found = await app.inject({ method: "GET", url: "/widget/spoon-demo/hello-world.svg" });
+    const missing = await app.inject({ method: "GET", url: "/widget/nobody/nothing" });
+
+    expect(found.statusCode).toBe(200);
+    expect(missing.statusCode).toBe(404);
+    expect(keys).toEqual([
+      "widget:spoon-demo/hello-world:dark",
+      "widget:nobody/nothing:dark",
+    ]);
+    await app.close();
+  });
 });
