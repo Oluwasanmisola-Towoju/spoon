@@ -3,3 +3,9 @@ dist
 .env
 *.log
 *.pem
+.agents/
+.claude/skills/
+.copilot/skills/
+docs
+skills-lock.json
+.scratch/
