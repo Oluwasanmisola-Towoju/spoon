@@ -21,6 +21,8 @@ const envSchema = z.object({
         .refine((value) => value === undefined || value.length >= 16, {
             message: "must be at least 16 characters (use a long random string)",
         }),
+    GITHUB_APP_ID: z.string().regex(/^\d*$/).optional(),
+    GITHUB_APP_PRIVATE_KEY_PATH: z.string().optional()
 });
 
 // used safeParse to return a result object instead of throwing, which lets us print a friendly error before exiting
