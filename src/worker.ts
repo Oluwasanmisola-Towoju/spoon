@@ -1,11 +1,23 @@
 import pg from "pg";
 import { env } from "./config/env.js";
 import { createWebhookWorker } from "./workers/webhook-worker.js";
+import { createPullRequestChecker } from "./services/pr-checker.js";
 
 const db = new pg.Pool({ connectionString: env.DATABASE_URL, max: 10 });
-const { close } = createWebhookWorker(db, env.REDIS_URL);
+
+// Built first, because the worker needs it when it starts. It is null when
+// GITHUB_APP_ID / GITHUB_APP_PRIVATE_KEY_PATH are blank, and then Spoon just
+// stores webhooks without touching GitHub. Never log the path or the key.
+const checker = createPullRequestChecker({
+  appId: env.GITHUB_APP_ID,
+  privateKeyPath: env.GITHUB_APP_PRIVATE_KEY_PATH,
+});
+
+// The one and only worker, now given the checker.
+const { close } = createWebhookWorker(db, env.REDIS_URL, { checker });
 
 console.log("[worker] started, waiting for webhook jobs");
+console.log(`[worker] pull request checks ${checker ? "enabled" : "disabled (GitHub App not configured)"}`);
 
 async function shutdown(signal: string) {
     console.log(`[worker] ${signal} received, finishing current jobs`);
