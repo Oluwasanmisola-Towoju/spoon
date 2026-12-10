@@ -1,0 +1,84 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    services:
+      postgres:
+        image: postgres:16
+        # These disposable credentials match docker-compose.yml for fork PRs.
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: spoon
+          # Use a UTF-8 locale available in the image.
+          LANG: C.UTF-8
+        ports:
+          - 5432:5432
+        # Run a query over TCP to verify the database and credentials after initialization.
+        options: >-
+          --health-cmd "PGPASSWORD=$POSTGRES_PASSWORD psql -h 127.0.0.1 -p 5432 -U $POSTGRES_USER -d $POSTGRES_DB -Atqc 'SELECT 1'"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 12
+      redis:
+        image: redis:7
+        ports:
+          - 6379:6379
+        # Require the actual reply so a Redis error cannot pass the health check.
+        options: >-
+          --health-cmd "redis-cli -h 127.0.0.1 -p 6379 ping | grep -qx PONG"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 12
+
+    steps:
+      - name: Check out source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # Read the pnpm version from package.json before setup-node restores its store.
+      - name: Set up pnpm
+        uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+
+      - name: Set up Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24'
+          cache: pnpm
+          cache-dependency-path: pnpm-lock.yaml
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      # tsx requires .env for migrations, and Vitest reads the same file.
+      # The dummy webhook secret meets Zod's 16-character minimum.
+      - name: Write test environment
+        run: |
+          cat > .env <<'EOF'
+          NODE_ENV=test
+          DATABASE_URL=postgres://postgres:postgres@127.0.0.1:5432/spoon
+          REDIS_URL=redis://127.0.0.1:6379
+          GITHUB_WEBHOOK_SECRET=spoon-ci-webhook-secret
+          EOF
+
+      - name: Typecheck
+        run: pnpm typecheck
+
+      - name: Migrate database
+        run: pnpm db:migrate
+
+      - name: Run tests
+        run: pnpm test
