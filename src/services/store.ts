@@ -18,12 +18,19 @@ export interface UserRecord {
 }
 
 // A confirmed private repository loses public access regardless of cached cards.
-export async function disableWidget(db: pg.Pool, githubId: number | string): Promise<void> {
+export async function disableWidget(db: pg.Pool, githubId: number | string, slug?: { owner: string; repo: string }): Promise<void> {
     const client = await db.connect();
     try {
         // Serialize privacy observations with backfills, then disable any card that already exists.
         await client.query("BEGIN");
         await recordPrivateRepository(client, githubId);
+        if (slug) {
+            // A private successor can now own the old card's public URL.
+            const previous = await client.query<{ github_id: string }>(
+                `SELECT github_id FROM repositories WHERE lower(owner) = lower($1)
+                 AND lower(name) = lower($2) AND github_id <> $3`, [slug.owner, slug.repo, githubId]);
+            if (previous.rows[0]) await recordPrivateRepository(client, previous.rows[0].github_id);
+        }
         await client.query("COMMIT");
     } catch (error) {
         await client.query("ROLLBACK");
@@ -34,13 +41,21 @@ export async function disableWidget(db: pg.Pool, githubId: number | string): Pro
 }
 
 // Record visibility and disable the widget in the caller's transaction.
-export async function recordPrivateRepository(client: pg.PoolClient, githubId: number | string): Promise<void> {
-    await client.query(
+export async function recordPrivateRepository(client: pg.PoolClient, githubId: number | string, sourceTime?: string, receivedAt?: string): Promise<boolean> {
+    // A whole-second GitHub observation can fall anywhere in that second, but never after receipt.
+    // Without a source time the original delivery receipt is the latest possible observation.
+    const applied = await client.query(
         `INSERT INTO repository_widget_visibility (repository_github_id, private_observed_at)
-         VALUES ($1, clock_timestamp())
-         ON CONFLICT (repository_github_id) DO UPDATE SET private_observed_at = clock_timestamp()`, [githubId]
+         VALUES ($1, LEAST(COALESCE($3::timestamptz, clock_timestamp()),
+             $2::timestamptz + interval '1 second' - interval '1 microsecond'))
+         ON CONFLICT (repository_github_id) DO UPDATE SET
+         private_observed_at = GREATEST(repository_widget_visibility.private_observed_at, EXCLUDED.private_observed_at)
+         WHERE repository_widget_visibility.public_observed_at IS NULL
+            OR EXCLUDED.private_observed_at >= repository_widget_visibility.public_observed_at`, [githubId, sourceTime, receivedAt]
     );
+    if (!applied.rowCount) return false;
     await client.query("UPDATE repositories SET widget_enabled = FALSE WHERE github_id = $1", [githubId]);
+    return true;
 }
 
 // insert or update a repo and return the internal id for it
@@ -57,15 +72,15 @@ export async function upsertRepository(db: Queryable, repo: RepoRecord): Promise
     // Incrementing the revision in this transaction publishes the updated rows to both themes.
     const result = await db.query<{ id: string }>(
     `INSERT INTO repositories (github_id, owner, name, forks_count, forks_count_observed_at)
-        VALUES ($1, $2, $3, $4, $5)
+        VALUES ($1, $2, $3, $4, date_trunc('second', $5::timestamptz))
         ON CONFLICT (github_id) DO UPDATE SET
         owner = EXCLUDED.owner,
         name = EXCLUDED.name,
         forks_count = CASE
             WHEN EXCLUDED.forks_count IS NULL
-                OR EXCLUDED.forks_count_observed_at < repositories.forks_count_observed_at THEN repositories.forks_count
+                OR EXCLUDED.forks_count_observed_at < date_trunc('second', repositories.forks_count_observed_at) THEN repositories.forks_count
             WHEN EXCLUDED.forks_count_observed_at IS NULL
-                OR EXCLUDED.forks_count_observed_at = repositories.forks_count_observed_at
+                OR EXCLUDED.forks_count_observed_at = date_trunc('second', repositories.forks_count_observed_at)
                 THEN GREATEST(EXCLUDED.forks_count, repositories.forks_count)
             ELSE EXCLUDED.forks_count
         END,
@@ -90,4 +105,14 @@ export async function upsertForker(db: Queryable, user: UserRecord): Promise<str
     [user.id, user.login, user.avatarUrl ?? null]
   );
   return result.rows[0].id;
+}
+
+// Serialize advisory dispatch with observations, including PRs without a stats row.
+// Sorting the batch gives concurrent syncs a consistent lock order.
+export async function observePullRequests(db: Queryable, ids: number[], updated: string[]) {
+    if (!ids.length) return;
+    await db.query(`INSERT INTO pr_advisory_observations (github_id, source_updated_at)
+        SELECT * FROM unnest($1::bigint[], $2::timestamptz[]) ORDER BY 1
+        ON CONFLICT (github_id) DO UPDATE SET source_updated_at = EXCLUDED.source_updated_at
+        WHERE EXCLUDED.source_updated_at > pr_advisory_observations.source_updated_at`, [ids, updated]);
 }

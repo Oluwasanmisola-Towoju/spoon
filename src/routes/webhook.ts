@@ -1,4 +1,5 @@
 import type { FastifyPluginAsync } from "fastify";
+import { privateRepositorySchema, processWebhook } from "../services/webhook-handlers.js";
 import { verifySignature } from "../services/webhook-signature.js";
 
 interface WebhookRouteOptions {
@@ -71,6 +72,12 @@ const webhookRoutes: FastifyPluginAsync<WebhookRouteOptions> = async (app, { sec
       `SELECT 1 FROM webhook_deliveries WHERE delivery_id = $1
        AND (queued_at IS NOT NULL OR processed_at IS NOT NULL)`, [deliveryId]
     );
+    // Commit revocation at the signed receiver, including repairs of legacy acknowledgements.
+    // No queue consumer is needed to make a private widget inaccessible.
+    if (privateRepositorySchema.safeParse(payload).success) {
+      await processWebhook(app.db, { deliveryId, event, payload });
+      return accepted.rowCount ? reply.send({ status: "duplicate" }) : reply.status(202).send({ status: "processed" });
+    }
     if (accepted.rowCount) return reply.status(200).send({ status: "duplicate" });
 
     // Persist the acknowledgement only after Redis has confirmed enqueueing.

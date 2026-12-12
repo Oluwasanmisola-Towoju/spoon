@@ -4,12 +4,12 @@
 
 import { createInstallationCommentApis, readPrivateKey } from "./github-app.js";
 import { runPullRequestChecks, type WarningResult } from "./pr-checks.js";
-import type { Queryable } from "./store.js";
+import type pg from "pg";
 
 // The worker records the warning outcome independently of stats ingestion.
-export type PullRequestChecker = (payload: unknown) => Promise<WarningResult>;
+export type PullRequestChecker = (payload: unknown, deliveryId: string) => Promise<WarningResult>;
 
-export function createPullRequestChecker(db: Queryable, config: {
+export function createPullRequestChecker(db: pg.Pool, config: {
   appId: string | undefined;
   privateKeyPath: string | undefined;
 }): PullRequestChecker | null {
@@ -23,5 +23,5 @@ export function createPullRequestChecker(db: Queryable, config: {
 
   // One client per installation (their tokens are cached inside), adapted to
   // the small interface the rules use.
-  return (payload) => runPullRequestChecks(db, apiFor, payload);
+  return (payload, deliveryId) => runPullRequestChecks(db, apiFor, payload, deliveryId);
 }

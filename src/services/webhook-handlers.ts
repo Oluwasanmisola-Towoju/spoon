@@ -1,7 +1,7 @@
 import type pg from "pg";
 import { z } from "zod";
 import type { WebhookJob } from "../types/webhook.js";
-import { recordPrivateRepository, upsertForker, upsertRepository } from "./store.js";
+import { observePullRequests, recordPrivateRepository, upsertForker, upsertRepository } from "./store.js";
 
 // a payload that can never succeed, however many times we retry (wrong shape,
 // missing fields). The worker turns this into "fail permanently, don't retry".
@@ -29,12 +29,18 @@ const repositorySchema = z.object({
 });
 
 // Visibility changes arrive as repository events and can also be observed on other deliveries.
-const privateRepositorySchema = z.object({
-  repository: z.object({ id: z.number().int(), private: z.literal(true) }),
+export const privateRepositorySchema = z.object({
+  repository: z.object({ id: z.number().int(), private: z.literal(true), updated_at: z.iso.datetime({ offset: true }).optional().catch(undefined) }),
 });
 
+// GitHub repository timestamps can be ISO strings or whole Unix seconds.
+const githubTime = z.union([
+  z.iso.datetime({ offset: true }),
+  z.number().int().min(0).max(253402300799).transform(seconds => new Date(seconds * 1000).toISOString()),
+]);
+
 const forkEventSchema = z.object({
-  forkee: z.object({ id: z.number().int(), owner: userSchema, created_at: z.iso.datetime({ offset: true }).optional() }),
+  forkee: z.object({ id: z.number().int(), owner: userSchema, created_at: githubTime.optional() }),
   repository: repositorySchema,
 });
 
@@ -95,6 +101,7 @@ async function handlePullRequest(client: pg.PoolClient, payload: unknown): Promi
   const event = parse(pullRequestEventSchema, payload, "pull_request");
   const pr = event.pull_request;
 
+  await observePullRequests(client, [pr.id], [pr.updated_at]);
   if (!TRACKED_PR_ACTIONS.has(event.action)) return `ignored: action "${event.action}" is not tracked`;
 
   // Same rule as the REST sync: a PR is "from a fork" when its source repo
@@ -145,6 +152,10 @@ async function handlePullRequest(client: pg.PoolClient, payload: unknown): Promi
       event.action,
     ]
   );
+  // Author identity can be recovered from an older snapshot, even after a merge.
+  if (forkerId) await client.query(
+    "UPDATE pull_requests SET forker_id = $2 WHERE github_id = $1 AND forker_id IS NULL", [pr.id, forkerId],
+  );
   return "stored pull request";
 }
 
@@ -158,22 +169,25 @@ export async function processWebhook(db: pg.Pool, job: WebhookJob): Promise<stri
       `INSERT INTO webhook_deliveries (delivery_id, event) VALUES ($1, $2)
        ON CONFLICT (delivery_id) DO NOTHING`, [job.deliveryId, job.event]
     );
-    const stored = await client.query<{ outcome: string | null; processed_at: Date | null }>(
-      `SELECT outcome, processed_at FROM webhook_deliveries WHERE delivery_id = $1 FOR UPDATE`,
+    const stored = await client.query<{ outcome: string | null; processed_at: Date | null; received_at: string }>(
+      `SELECT outcome, processed_at, received_at::text FROM webhook_deliveries WHERE delivery_id = $1 FOR UPDATE`,
       [job.deliveryId],
     );
     const previous = stored.rows[0];
-    if (previous?.processed_at && previous.outcome !== null) {
+    const visibility = privateRepositorySchema.safeParse(job.payload);
+    const needsPrivacyRepair = visibility.success && previous.outcome !== "disabled private widget"
+      && previous.outcome !== "ignored: superseded private observation";
+    if (previous.processed_at && previous.outcome !== null && !needsPrivacyRepair) {
       await client.query("COMMIT");
       return previous.outcome;
     }
 
     // A private visibility observation is authoritative even when the stats fields are incomplete.
-    const visibility = privateRepositorySchema.safeParse(job.payload);
     let outcome: string;
     if (visibility.success) {
-      await recordPrivateRepository(client, visibility.data.repository.id);
-      outcome = "disabled private widget";
+      const repo = visibility.data.repository;
+      const applied = await recordPrivateRepository(client, repo.id, repo.updated_at, previous.received_at);
+      outcome = applied ? "disabled private widget" : "ignored: superseded private observation";
     } else {
       switch (job.event) {
         case "fork":

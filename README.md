@@ -121,3 +121,23 @@ test/              tests
 ## License
 
 MIT
+
+### Recovering a PR warning
+
+Find the warning by repository GitHub ID, PR number and exact hidden marker in
+`pull_request_warnings`. After repairing permissions for a rejected POST, run
+`SELECT recover_pr_warning(123, 42, '<!-- spoon:pr-from-default-branch -->', 'permission-repaired');`
+with the affected warning's identifiers. A true result releases that warning.
+Retry the retained failed delivery job using BullMQ's `Job.retry()`, or process
+a new eligible delivery. Both paths check the GitHub marker before sending.
+
+For an unconfirmed POST, first stop and drain workers that could still dispatch
+it. Check GitHub and the original request trace. A missing marker alone is
+insufficient evidence. Use the same function with `confirmed-unsent` only when
+independent evidence proves the request never went out. Otherwise keep the
+claim for read-only marker reconciliation. A confirmed posted claim stays final.
+
+On a rolling upgrade, stop legacy consumers before enabling the new public
+origin. Run the migrations and replace the webhook receiver and workers.
+Redeliver any private-repository deliveries acknowledged by a legacy worker
+during cutover. The signed receiver applies revocation before acknowledgement.

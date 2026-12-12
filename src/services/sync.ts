@@ -1,6 +1,6 @@
 import type pg from "pg";
 import type { GitHubClient, GitHubUser } from "../types/github.js";
-import { disableWidget, upsertRepository } from "./store.js";
+import { observePullRequests, disableWidget, upsertRepository } from "./store.js";
 import { RepoNotFoundError } from "./github.js";
 
 export interface SyncSummary {
@@ -29,7 +29,7 @@ export async function syncRepository(
         // Disable a previously public card before requesting any repository history.
         repoInfo = await github.getRepo(owner, repo);
         if (repoInfo.private !== false) {
-            await disableWidget(db, repoInfo.id);
+            await disableWidget(db, repoInfo.id, { owner, repo });
             throw new RepoNotFoundError(owner, repo);
         }
         // The fork and PR lists can be fetched independently.
@@ -39,6 +39,7 @@ export async function syncRepository(
         ]);
         // The slug and visibility may have changed during pagination.
         const current = await github.getRepo(owner, repo);
+        if (current.private !== false) await disableWidget(db, current.id, { owner, repo });
         if (current.private !== false || current.id !== repoInfo.id) throw new RepoNotFoundError(owner, repo);
     } catch (error) {
         if (error instanceof RepoNotFoundError) {
@@ -70,6 +71,8 @@ export async function syncRepository(
     try {
         await client.query("BEGIN");
 
+        await observePullRequests(client, prs.items.map(p => p.id), prs.items.map(p => p.updatedAt));
+
         // Lock the visibility record before publishing stats. A privacy event that arrives during
         // pagination prevents publication, even when the repository had no previous widget.
         await client.query(
@@ -81,6 +84,10 @@ export async function syncRepository(
              AND (private_observed_at IS NULL OR private_observed_at < $2) FOR UPDATE`, [repoInfo.id, start.started_at]
         );
         if (!visibility.rowCount) throw new RepoNotFoundError(owner, repo);
+
+        // A delayed private payload older than this verified public observation cannot revoke it.
+        await client.query(`UPDATE repository_widget_visibility SET public_observed_at = GREATEST(public_observed_at, $2)
+            WHERE repository_github_id = $1`, [repoInfo.id, start.started_at]);
 
         // repo upsert lives in store.ts now, sice webhook handlers need the exact same logic
         const repositoryId = await upsertRepository(client, { ...repoInfo, forksCountObservedAt: start.started_at });
@@ -159,6 +166,13 @@ export async function syncRepository(
                 prs.items.map((p) => p.createdAt),
                 prs.items.map((p) => p.updatedAt),
                 ]
+            );
+            // Recover identity independently of state freshness, including for merged rows.
+            await client.query(
+                `UPDATE pull_requests pr SET forker_id = known.forker_id
+                 FROM unnest($1::bigint[], $2::bigint[]) AS known(github_id, forker_id)
+                 WHERE pr.github_id = known.github_id AND pr.forker_id IS NULL`,
+                [prs.items.map(p => p.id), prs.items.map(p => internalId(p.author))],
             );
         }
 

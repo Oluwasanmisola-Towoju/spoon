@@ -13,6 +13,7 @@ beforeAll(async () => {
 });
 // Deleting the repo cascades to its forks and pull requests.
 afterEach(async () => {
+  await pool.query("DELETE FROM pr_advisory_observations WHERE github_id = 7300001");
   await pool.query("DELETE FROM repositories WHERE github_id = $1", [DEMO_REPO.id]);
   await pool.query("DELETE FROM repository_widget_visibility WHERE repository_github_id = $1", [DEMO_REPO.id]);
   await pool.query("DELETE FROM webhook_deliveries WHERE delivery_id LIKE 'handler-test-%'");
@@ -86,6 +87,19 @@ describe("fork events", () => {
     }
   });
 
+  it("orders integer Unix seconds alongside ISO fork timestamps", async () => {
+    const event = forkEvent();
+    await run("fork", { ...event, forkee: { ...event.forkee, created_at: 1767225600 } });
+    await run("fork", forkEvent({ createdAt: "2025-12-31T23:59:59Z", repo: { ...DEMO_REPO, forksCount: 5 } }));
+    expect((await getWidgetData(pool, DEMO_REPO.owner, DEMO_REPO.name))?.forkCount).toBe(12);
+  });
+
+  it("keeps the higher fork count within the same GitHub timestamp second", async () => {
+    await run("fork", forkEvent({ createdAt: "2026-04-01T00:00:00.832141Z" }));
+    await run("fork", forkEvent({ createdAt: "2026-04-01T00:00:00Z", repo: { ...DEMO_REPO, forksCount: 15 } }));
+    expect((await getWidgetData(pool, DEMO_REPO.owner, DEMO_REPO.name))?.forkCount).toBe(15);
+  });
+
   it("stores a late fork without restoring its older repository total", async () => {
     // Both forks are real. The older payload includes a snapshot from before the newer fork.
     await run("fork", forkEvent({ repo: { ...DEMO_REPO, forksCount: 14 }, createdAt: "2026-04-02T00:00:00Z" }));
@@ -100,6 +114,15 @@ describe("fork events", () => {
 });
 
 describe("pull_request events", () => {
+  it("credits the known author from a delayed opening after a deleted-author merge", async () => {
+    await run("fork", forkEvent());
+    await run("pull_request", pullRequestEvent({ action: "closed", merged: true, deletedAuthor: true }));
+    await run("pull_request", pullRequestEvent({ title: "older opening", updatedAt: "2026-03-01T00:00:00Z" }));
+    const widget = await getWidgetData(pool, DEMO_REPO.owner, DEMO_REPO.name);
+    expect(widget?.topForkers[0]).toEqual({ login: "new-forker", mergedPrCount: 1 });
+    expect(await prState()).toMatchObject({ state: "merged", title: "Add a feature" });
+  });
+
   it("tracks a PR from opened to merged", async () => {
     await run("fork", forkEvent());
     await run("pull_request", pullRequestEvent({ action: "opened" }));

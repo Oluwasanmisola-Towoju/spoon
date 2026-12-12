@@ -88,8 +88,8 @@ describe.skipIf(!up)("queue -> worker -> database", () => {
   const queueName = `test-${randomUUID()}`;
   const queue = createWebhookQueue(env.REDIS_URL, queueName);
   let commentApi: ((installationId: number) => PrCommentApi) | undefined;
-  const checkerFor = (db: pg.Pool) => (payload: unknown) => commentApi
-    ? runPullRequestChecks(db, commentApi, payload)
+  const checkerFor = (db: pg.Pool) => (payload: unknown, deliveryId: string) => commentApi
+    ? runPullRequestChecks(db, commentApi, payload, deliveryId)
     : Promise.resolve({ status: "skipped" as const, detail: "GitHub App not configured" });
   const { worker, close } = createWebhookWorker(pool, env.REDIS_URL, { queueName, checker: checkerFor(pool), concurrency: 1 });
 
@@ -99,6 +99,8 @@ describe.skipIf(!up)("queue -> worker -> database", () => {
   afterAll(async () => {
     await close();
     await queue.close();
+    await pool.query("DELETE FROM pr_advisory_observations WHERE github_id BETWEEN 7300001 AND 7300036");
+    await pool.query("DELETE FROM installation_comment_cooldowns WHERE installation_id = 99");
     await pool.query("DELETE FROM pull_request_warnings WHERE repository_github_id = $1", [DEMO_REPO.id]);
     await pool.query("DELETE FROM repositories WHERE github_id = ANY($1)", [[DEMO_REPO.id, visibilityRaceRepoId]]);
     await pool.query("DELETE FROM repository_widget_visibility WHERE repository_github_id = ANY($1)", [[DEMO_REPO.id, visibilityRaceRepoId]]);
@@ -185,9 +187,12 @@ describe.skipIf(!up)("queue -> worker -> database", () => {
     const release = new Promise<void>((resolve) => { releaseHistory = resolve; });
     const app = await buildApp({ webhookSecret: secret, enqueueWebHook: queue.add });
     // GitHub first says public, then the worker sees a privacy change before sync commits.
+    let observationSecond: string | undefined;
     const pendingSync = syncRepository(pool, {
       getRepo: async () => ({ ...repo, forksCount: 12, private: false }),
       async listForks() {
+        const { rows } = await pool.query("SELECT date_trunc('second', clock_timestamp()) AS observed");
+        observationSecond = rows[0].observed.toISOString();
         reachedHistory();
         await release;
         return { items: [], complete: true };
@@ -195,8 +200,8 @@ describe.skipIf(!up)("queue -> worker -> database", () => {
       listForkPullRequests: async () => ({ items: [], complete: true }),
     }, repo.owner, repo.name).catch((error: unknown) => error);
     try {
-      await fetching;
-      const { id } = await deliver(app, "repository", { action: "privatized", repository: { id: repo.id, private: true } });
+      await Promise.race([fetching, pendingSync.then(result => { throw result; })]);
+      const { id } = await deliver(app, "repository", { action: "privatized", repository: { id: repo.id, private: true, updated_at: observationSecond } });
       await storedDelivery(id);
       releaseHistory();
       const result = await pendingSync;
@@ -324,8 +329,8 @@ describe.skipIf(!up)("queue -> worker -> database", () => {
       expect(posted).toHaveLength(1);
       expect(posted[0]).toContain(MAIN_BRANCH_MARKER);
       expect(posted[0]).toContain("create a new branch from `trunk`");
-      const comments = "/repos/spoon-demo/webhook-demo/issues/11/comments";
-      expect(requests).toEqual([`GET ${comments}`, `POST ${comments}`, "GET /repos/spoon-demo/webhook-demo/issues/13/comments"]);
+      const comments = "/repositories/7000001/issues/11/comments";
+      expect(requests).toEqual([`GET ${comments}`, `POST ${comments}`, "GET /repositories/7000001/issues/13/comments"]);
     } finally {
       commentApi = undefined;
       await app.close();
@@ -344,7 +349,7 @@ describe.skipIf(!up)("queue -> worker -> database", () => {
         await bothLookups;
         return false;
       },
-      async createComment(_owner, _repo, _number, body) { posted.push(body); },
+      async createComment(_repositoryId, _number, body) { posted.push(body); },
     });
     const otherPool = new pg.Pool({ connectionString: env.DATABASE_URL });
     const other = createWebhookWorker(otherPool, env.REDIS_URL, { queueName, checker: checkerFor(otherPool), concurrency: 1 });
@@ -376,8 +381,8 @@ describe.skipIf(!up)("queue -> worker -> database", () => {
     let visible = false;
     const posted: string[] = [];
     commentApi = () => ({
-      hasComment: async (_owner, _repo, _number, marker) => visible && posted.some((body) => body.includes(marker)),
-      async createComment(_owner, _repo, _number, body) {
+      hasComment: async (_repositoryId, _number, marker) => visible && posted.some((body) => body.includes(marker)),
+      async createComment(_repositoryId, _number, body) {
         posted.push(body);
         throw new Error("fake transport diagnostic");
       },
@@ -401,8 +406,8 @@ describe.skipIf(!up)("queue -> worker -> database", () => {
       }));
       await storedDelivery(merged.id);
       visible = true;
-      await waitForWarning(first.id, "posted", "skipped");
-      await waitForWarning(repeated.id, "posted", "skipped");
+      const reconciled = await Promise.all([first, repeated].map(delivery => waitForWarning(delivery.id, "posted", "skipped")));
+      expect(reconciled.map(row => row.warning_outcome)).toContain("posted");
       expect(posted).toHaveLength(1);
     } finally {
       commentApi = undefined;
@@ -500,6 +505,28 @@ describe.skipIf(!up)("queue -> worker -> database", () => {
     }
   }, 15_000);
 
+  it("retains a sanitized checker exception after five attempts on committed ingestion", async () => {
+    const connection = createRedisConnection(env.REDIS_URL);
+    const jobs = new Queue<WebhookJob>(queueName, { connection });
+    commentApi = () => { throw new Error("private exception diagnostic"); };
+    const app = await buildApp({ webhookSecret: secret, enqueueWebHook: async job => {
+      await jobs.add(job.event, job, { jobId: job.deliveryId, attempts: 5 });
+    } });
+    try {
+      const { id } = await deliver(app, "pull_request", appPullRequest({ prId: 7300035, number: 35 }));
+      await waitFor(async () => (await (await jobs.getJob(id))?.getState()) === "failed" || undefined);
+      expect(await storedDelivery(id)).toMatchObject({
+        outcome: "stored pull request", warning_outcome: "failed", warning_detail: "Advisory processing failed", error: null,
+      });
+      expect((await jobs.getJob(id))?.attemptsMade).toBe(5);
+    } finally {
+      commentApi = undefined;
+      await app.close();
+      await jobs.close();
+      connection.disconnect();
+    }
+  });
+
   it("records when a temporary warning failure exhausts the queue's retry budget", async () => {
     const connection = createRedisConnection(env.REDIS_URL);
     const limited = new Queue<WebhookJob>(queueName, { connection });
@@ -530,11 +557,11 @@ describe.skipIf(!up)("queue -> worker -> database", () => {
     const posted: Array<{ number: number; body: string }> = [];
     const lookups: number[] = [];
     commentApi = () => ({
-      async hasComment(_owner, _repo, number, marker) {
+      async hasComment(_repositoryId, number, marker) {
         lookups.push(number);
         return posted.some((entry) => entry.number === number && entry.body.includes(marker));
       },
-      async createComment(_owner, _repo, number, body) { posted.push({ number, body }); },
+      async createComment(_repositoryId, number, body) { posted.push({ number, body }); },
     });
     const app = await buildApp({ webhookSecret: secret, enqueueWebHook: queue.add });
     const check = async (opts: Parameters<typeof pullRequestEvent>[0]) => {
@@ -560,6 +587,10 @@ describe.skipIf(!up)("queue -> worker -> database", () => {
       await check({ ...deletedAuthor, action: "closed", closed: true, deletedAuthor: true });
       await check(deletedAuthor); // a closure with no GitHub user still suppresses the stale opening
 
+      const restored = { prId: 7300026, number: 26 };
+      await check({ ...restored, action: "labeled", updatedAt: "2026-05-01T00:00:00Z" });
+      expect((await check({ ...restored, action: "edited", deletedFork: true })).warning_outcome).toBe("skipped");
+
       expect(lookups).toEqual([18, 18, 19]);
       expect(posted.map(({ number }) => number)).toEqual([18, 18, 19]);
       expect(posted[0].body).toContain(MAIN_BRANCH_MARKER);
@@ -572,24 +603,57 @@ describe.skipIf(!up)("queue -> worker -> database", () => {
     }
   });
 
+  it("waits for a concurrent PR-state write before starting a claimed POST", async () => {
+    const app = await buildApp({ webhookSecret: secret, enqueueWebHook: queue.add });
+    const pr = { prId: 7300036, number: 36 };
+    let posts = 0;
+    const writer = await pool.connect();
+    try {
+      await storedDelivery((await deliver(app, "pull_request", appPullRequest({ ...pr, headRef: "topic" }))).id);
+      // Simulate a state writer committing after the marker lookup and before dispatch.
+      commentApi = () => ({
+        async hasComment() {
+          await writer.query("BEGIN");
+          await writer.query("UPDATE pull_requests SET state = 'merged' WHERE github_id = $1", [pr.prId]);
+          return false;
+        },
+        async createComment() { posts++; },
+      });
+      const opening = await deliver(app, "pull_request", appPullRequest(pr));
+      await waitFor(async () => {
+        const { rows } = await writer.query(`SELECT EXISTS (SELECT FROM pg_stat_activity
+          WHERE pg_backend_pid() = ANY(pg_blocking_pids(pid))) AS waiting`);
+        return posts > 0 || rows[0].waiting || undefined;
+      }, 2500);
+      await writer.query("COMMIT");
+      expect((await waitForWarning(opening.id)).warning_outcome).toBe("skipped");
+      expect(posts).toBe(0);
+    } finally {
+      await writer.query("ROLLBACK");
+      writer.release();
+      commentApi = undefined;
+      await app.close();
+    }
+  });
+
   it("stays quiet when the PR is merged during the source warning's GitHub lookup", async () => {
     const otherPool = new pg.Pool({ connectionString: env.DATABASE_URL });
     const other = createWebhookWorker(otherPool, env.REDIS_URL, { queueName, checker: checkerFor(otherPool), concurrency: 1 });
     const app = await buildApp({ webhookSecret: secret, enqueueWebHook: queue.add });
-    let start!: () => void;
+    let lookupStarted = false;
     let release!: () => void;
-    const started = new Promise<void>((resolve) => { start = resolve; });
     const held = new Promise<void>((resolve) => { release = resolve; });
     let posts = 0;
     // Hold one worker in the lookup while the other stores the newer merge delivery.
     commentApi = () => ({
-      async hasComment() { start(); await held; return false; },
+      async hasComment() { lookupStarted = true; await held; return false; },
       async createComment() { posts++; },
     });
     try {
       const pr = { prId: 7300023, number: 23, deletedFork: true };
       const opening = await deliver(app, "pull_request", appPullRequest(pr));
-      await started;
+      expect(opening.response.statusCode).toBe(202);
+      await waitFor(async () => lookupStarted || undefined, 2_000);
       const merged = await deliver(app, "pull_request", appPullRequest({
         ...pr, action: "closed", merged: true, updatedAt: "2026-04-02T00:00:00Z",
       }));

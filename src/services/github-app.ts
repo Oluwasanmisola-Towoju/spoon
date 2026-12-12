@@ -1,7 +1,7 @@
 import { readFileSync } from "node:fs";
 import { Octokit } from "@octokit/rest";
 import { createAppAuth } from "@octokit/auth-app";
-import { CommentRateLimitError, CommentRejectedError, type PrCommentApi } from "./pr-checks.js";
+import { CommentUnsentError, CommentRateLimitError, CommentRejectedError, type PrCommentApi } from "./pr-checks.js";
 
 export function readPrivateKey(path: string): string {
     try {
@@ -52,16 +52,16 @@ export function createInstallationCommentApis(
 
 export function createPrCommentApi(octokit: Octokit, appId: number, getBotLogin: () => Promise<string>): PrCommentApi {
     return {
-        async hasComment(owner, repo, number, marker) {
+        async hasComment(repositoryId, number, marker) {
             // A marker only confirms an earlier post when GitHub attributes it to this App.
-            const pages = octokit.paginate.iterator(octokit.rest.issues.listComments, {
-                owner,
-                repo,
-                issue_number: number,
-                per_page: 100
-            });
+            const route = "/repositories/{repositoryId}/issues/{number}/comments";
             try {
-                for await (const { data } of pages) {
+                // Keep every page on the original repository ID even if the slug is reused.
+                for (let page = 1; ; page++) {
+                    const { data, headers } = await octokit.request(`GET ${route}`, {
+                        repositoryId, number, per_page: 100, ...(page > 1 && { page }),
+                        request: { redirect: "error", signal: AbortSignal.timeout(10_000) },
+                    });
                     for (const comment of data) {
                         if (!comment.body?.includes(marker)) continue;
                         const authorApp = comment.performed_via_github_app;
@@ -69,15 +69,17 @@ export function createPrCommentApi(octokit: Octokit, appId: number, getBotLogin:
                         if (!authorApp && comment.user?.type === "Bot"
                             && comment.user.login.toLowerCase() === (await getBotLogin()).toLowerCase()) return true;
                     }
+                    if (!headers.link?.includes('rel="next"')) return false;
                 }
-                return false;
             } catch (error) {
                 throwCommentError(error);
             }
         },
-        async createComment(owner, repo, number, body) {
+        async createComment(repositoryId, number, body) {
             try {
-                await octokit.rest.issues.createComment({ owner, repo, issue_number: number, body });
+                await octokit.request("POST /repositories/{repositoryId}/issues/{number}/comments", {
+                    repositoryId, number, body, request: { redirect: "error", signal: AbortSignal.timeout(10_000) },
+                });
             } catch (error) {
                 throwCommentError(error);
             }
@@ -106,6 +108,12 @@ function throwCommentError(error: unknown): never {
     // Timeouts and retryable conflicts are ambiguous. Other client failures rejected the write.
     if (status && status >= 400 && status < 500 && ![408, 409, 425].includes(status)) {
         throw new CommentRejectedError(status);
+    }
+    // Only pre-connection errors establish that no HTTP bytes reached the target.
+    for (let cause = error; cause instanceof Error; cause = cause.cause) {
+        if ("code" in cause && ["ENOTFOUND", "EAI_AGAIN", "ECONNREFUSED", "UND_ERR_CONNECT_TIMEOUT"].includes(String(cause.code))) {
+            throw new CommentUnsentError();
+        }
     }
     // Transport failures and server errors cannot establish whether a write reached GitHub.
     throw new Error("GitHub comment API request failed");

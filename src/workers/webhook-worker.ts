@@ -21,13 +21,16 @@ export function createWebhookWorker(db: pg.Pool, redisUrl: string, options: Work
     const worker = new Worker<WebhookJob>(
         options.queueName ?? WEBHOOK_QUEUE_NAME,
         async (job, token) => {
+            let ingested = false;
             try {
                 // Ingestion commits once per delivery, even when the advisory is retried.
                 const outcome = await processWebhook(db, job.data);
 
+                ingested = true;
+
                 // The data is safely in Postgres. Record the advisory result separately.
                 if (job.data.event === "pull_request") {
-                    const result = await options.checker?.(job.data.payload)
+                    const result = await options.checker?.(job.data.payload, job.data.deliveryId)
                         ?? { status: "skipped", detail: "GitHub App not configured" };
                     // Count starts because moving a job to delayed does not increment attemptsMade.
                     const exhausted = result.retry && job.attemptsStarted >= (job.opts.attempts ?? 1);
@@ -54,10 +57,15 @@ export function createWebhookWorker(db: pg.Pool, redisUrl: string, options: Work
                 // Keep backend diagnostics and payload values out of BullMQ, PostgreSQL, and logs.
                 if (error instanceof DelayedError || error instanceof PermanentWarningError) throw error;
                 const permanent = error instanceof PermanentWebhookError;
-                const detail = permanent ? error.message : "Webhook processing failed";
+                const detail = ingested ? "Advisory processing failed" : permanent ? error.message : "Webhook processing failed";
                 try {
                     // Await failure recording before BullMQ can start a retry that clears the error.
-                    await db.query(
+                    if (ingested) {
+                        const exhausted = job.attemptsStarted >= (job.opts.attempts ?? 1);
+                        await db.query(`UPDATE webhook_deliveries SET warning_outcome = $2, warning_detail = $3
+                            WHERE delivery_id = $1 AND warning_outcome IS DISTINCT FROM 'posted'`,
+                            [job.data.deliveryId, exhausted ? "failed" : "deferred", detail]);
+                    } else await db.query(
                         "UPDATE webhook_deliveries SET error = $2 WHERE delivery_id = $1 AND processed_at IS NULL",
                         [job.data.deliveryId, detail],
                     );

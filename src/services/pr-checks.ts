@@ -2,8 +2,9 @@
 //
 // Rules that read a pull request event and post an advisory comment when eligible.
 
+import type pg from "pg";
 import { z } from "zod";
-import type { Queryable } from "./store.js";
+import { observePullRequests, type Queryable } from "./store.js";
 
 // The narrow slice of GitHub's pull_request payload these checks need.
 // Separate from the schema in webhook-handlers.ts on purpose: that one is about
@@ -43,8 +44,8 @@ export interface PullRequestFacts {
 
 // What Spoon needs from GitHub. A fake of this is all a test requires.
 export interface PrCommentApi {
-  hasComment(owner: string, repo: string, number: number, marker: string): Promise<boolean>;
-  createComment(owner: string, repo: string, number: number, body: string): Promise<void>;
+  hasComment(repositoryId: number, number: number, marker: string): Promise<boolean>;
+  createComment(repositoryId: number, number: number, body: string): Promise<void>;
 }
 
 export interface WarningResult {
@@ -60,6 +61,9 @@ export class CommentRateLimitError extends Error {
     super("GitHub comment API rate limited");
   }
 }
+
+// An adapter can establish that DNS or connection setup failed before dispatch.
+export class CommentUnsentError extends Error {}
 
 // Only the HTTP status is carried forward, since response diagnostics can contain credentials.
 export class CommentRejectedError extends Error {
@@ -132,9 +136,10 @@ export function extractFacts(payload: unknown) {
 // The runner. `apiFor` hands back a GitHub client for one installation.
 // Decide eligibility before accessing the installation or its comment API.
 export async function runPullRequestChecks(
-  db: Queryable,
+  db: pg.Pool,
   apiFor: (installationId: number) => PrCommentApi,
   payload: unknown,
+  deliveryId?: string,
 ): Promise<WarningResult> {
   const extracted = extractFacts(payload);
   if (!extracted) return { status: "skipped", detail: "payload not usable" };
@@ -158,33 +163,38 @@ If you plan to update the pull request, check that the source repository and bra
     return { status: "skipped", detail: "nothing to flag" };
   }
 
-  return sendWarning(db, () => apiFor(installationId), facts, warning, prId, updatedAt);
+  return sendWarning(db, () => apiFor(installationId), facts, warning, prId, updatedAt, installationId, deliveryId);
 }
 
 // Check GitHub for pre-existing comments, then commit a database claim before any write.
 async function sendWarning(
-  db: Queryable,
+  db: pg.Pool,
   apiFor: () => PrCommentApi,
   facts: PullRequestFacts,
   warning: { name: string; marker: string; body: string },
   prId: number,
   updatedAt: string,
+  installationId: number,
+  deliveryId?: string,
 ): Promise<WarningResult> {
   const { marker, body } = warning;
   const key = [facts.baseRepoId, facts.number, marker];
-  const existing = await db.query<{ state: string; retry_at: Date | null }>(
-    `SELECT state, retry_at FROM pull_request_warnings
+  const existing = await db.query<{ state: string; retry_at: Date | null; sending_delivery_id: string | null }>(
+    `SELECT state, retry_at, sending_delivery_id FROM pull_request_warnings
      WHERE repository_github_id = $1 AND pull_request_number = $2 AND marker = $3`, key,
   );
   const previous = existing.rows[0];
   const sending = previous?.state === "sending";
-  const closed = { status: "skipped", detail: "newer closed pull request state" } as const;
+  const closed = { status: "skipped", detail: "superseded pull request snapshot" } as const;
   const unresolved = { status: "unresolved", detail: "warning post unconfirmed", retry: true } as const;
+  if (deliveryId && previous?.state === "posted" && previous.sending_delivery_id === deliveryId) {
+    return { status: "posted", detail: "confirmed warning on GitHub" };
+  }
   // A closed PR can still have an in-flight claim that requires read-only reconciliation.
-  if (!sending && await hasClosedSnapshot(db, prId, updatedAt)) return closed;
+  if (!sending && await hasSupersedingSnapshot(db, prId, updatedAt, marker)) return closed;
   if (previous?.state === "posted") return { status: "skipped", detail: "warning already posted" };
   if (previous?.state === "failed") return { status: "failed", detail: "GitHub previously rejected the warning" };
-  const retryAt = previous?.retry_at?.getTime();
+  const retryAt = Math.max(previous?.retry_at?.getTime() ?? 0, await installationDeadline(db, installationId));
   if (retryAt && retryAt > Date.now()) {
     return sending ? { ...unresolved, retryAt } : rateLimitedWarning(retryAt);
   }
@@ -192,7 +202,7 @@ async function sendWarning(
   const api = apiFor();
   let found: boolean;
   try {
-    found = await api.hasComment(facts.owner, facts.repo, facts.number, marker);
+    found = await api.hasComment(facts.baseRepoId, facts.number, marker);
   } catch (error) {
     if (error instanceof CommentRejectedError) {
       // A permission failure during verification leaves earlier acceptance unknown.
@@ -205,6 +215,7 @@ async function sendWarning(
         : { status: "deferred", detail: "GitHub comment lookup temporarily unavailable", retry: true };
     }
     // Cooling down a lookup must preserve any earlier, still unconfirmed claim.
+    await recordDeadline(db, installationId, error.retryAt);
     const cooldown = await db.query<{ state: string }>(
       `INSERT INTO pull_request_warnings (repository_github_id, pull_request_number, marker, state, retry_at)
        VALUES ($1, $2, $3, 'ready', $4)
@@ -231,27 +242,64 @@ async function sendWarning(
 
   // Only a fresh claim or a definitively rejected, cooled-down request can proceed.
   const claim = await db.query(
-    `INSERT INTO pull_request_warnings (repository_github_id, pull_request_number, marker)
-     SELECT $1::bigint, $2::integer, $3::text WHERE NOT EXISTS (
+    `INSERT INTO pull_request_warnings (repository_github_id, pull_request_number, marker, sending_delivery_id)
+     SELECT $1::bigint, $2::integer, $3::text, $7 WHERE NOT EXISTS (
        SELECT 1 FROM pull_requests WHERE github_id = $4
-       AND (state = 'merged' OR (state = 'closed' AND source_updated_at >= $5))
+       AND (state = 'merged' OR (state = 'closed' AND source_updated_at >= $5) OR ($3 = $6 AND source_updated_at > $5))
      )
-     ON CONFLICT (repository_github_id, pull_request_number, marker) DO UPDATE SET state = 'sending', retry_at = NULL
-     WHERE pull_request_warnings.state = 'ready' AND pull_request_warnings.retry_at <= now()`, [...key, prId, updatedAt],
+     AND NOT EXISTS (SELECT 1 FROM pr_advisory_observations WHERE github_id = $4 AND $3 = $6 AND source_updated_at > $5)
+     ON CONFLICT (repository_github_id, pull_request_number, marker) DO UPDATE SET state = 'sending', sending_delivery_id = EXCLUDED.sending_delivery_id, retry_at = NULL
+     WHERE pull_request_warnings.state = 'ready' AND pull_request_warnings.retry_at <= now()`, [...key, prId, updatedAt, SOURCE_UNAVAILABLE_MARKER, deliveryId],
   );
-  if (claim.rowCount === 0) return await hasClosedSnapshot(db, prId, updatedAt) ? closed : unresolved;
+  if (claim.rowCount === 0) return await hasSupersedingSnapshot(db, prId, updatedAt, marker) ? closed : unresolved;
+
+  // Keep the committed claim across crashes. Serialize dispatch with concurrent state writes.
+  const client = await db.connect();
+  let rejection: unknown;
+  try {
+    await client.query("BEGIN");
+    // The upsert locks even on conflict with a newer observation, including before the first stats row.
+    await observePullRequests(client, [prId], [updatedAt]);
+    await client.query("SELECT github_id FROM pull_requests WHERE github_id = $1 FOR UPDATE", [prId]);
+    if (await hasSupersedingSnapshot(client, prId, updatedAt, marker)) {
+      await client.query(`DELETE FROM pull_request_warnings WHERE repository_github_id = $1
+        AND pull_request_number = $2 AND marker = $3 AND state = 'sending'`, key);
+      await client.query("COMMIT");
+      return closed;
+    }
+    const deadline = await installationDeadline(client, installationId);
+    if (deadline > Date.now()) rejection = new CommentRateLimitError(deadline);
+    else {
+      try {
+        await api.createComment(facts.baseRepoId, facts.number, body);
+      } catch (error) {
+        rejection = error instanceof Error ? error : new Error("unconfirmed comment");
+      }
+    }
+    await client.query("COMMIT");
+  } catch (error) {
+    await client.query("ROLLBACK");
+    throw error;
+  } finally {
+    client.release();
+  }
 
   // A lost response leaves the claim intact. A retry can only look for the marker.
-  try {
-    await api.createComment(facts.owner, facts.repo, facts.number, body);
-  } catch (error) {
+  if (rejection) {
+    const error = rejection;
     if (error instanceof CommentRateLimitError) {
+      await recordDeadline(db, installationId, error.retryAt);
       await db.query(
         `UPDATE pull_request_warnings SET state = 'ready', retry_at = GREATEST(retry_at, $4::timestamptz)
          WHERE repository_github_id = $1 AND pull_request_number = $2 AND marker = $3 AND state = 'sending'`,
         [...key, new Date(error.retryAt)],
       );
       return rateLimitedWarning(error.retryAt);
+    }
+    if (error instanceof CommentUnsentError) {
+      await db.query(`UPDATE pull_request_warnings SET state = 'ready', retry_at = now()
+        WHERE repository_github_id = $1 AND pull_request_number = $2 AND marker = $3 AND state = 'sending'`, key);
+      return { status: "deferred", detail: "comment request did not connect", retry: true };
     }
     if (error instanceof CommentRejectedError) {
       await db.query(
@@ -270,10 +318,11 @@ async function sendWarning(
 }
 
 // A merge is final. A closure only supersedes open snapshots at or before its timestamp.
-async function hasClosedSnapshot(db: Queryable, prId: number, updatedAt: string): Promise<boolean> {
+async function hasSupersedingSnapshot(db: Queryable, prId: number, updatedAt: string, marker: string): Promise<boolean> {
   const result = await db.query(
     `SELECT 1 FROM pull_requests WHERE github_id = $1
-     AND (state = 'merged' OR (state = 'closed' AND source_updated_at >= $2))`, [prId, updatedAt],
+     AND (state = 'merged' OR (state = 'closed' AND source_updated_at >= $2) OR ($3 AND source_updated_at > $2))
+     UNION SELECT 1 FROM pr_advisory_observations WHERE github_id = $1 AND $3 AND source_updated_at > $2`, [prId, updatedAt, marker === SOURCE_UNAVAILABLE_MARKER],
   );
   return result.rowCount === 1;
 }
@@ -281,4 +330,18 @@ async function hasClosedSnapshot(db: Queryable, prId: number, updatedAt: string)
 // The worker uses this deadline to defer the job without occupying a worker slot.
 function rateLimitedWarning(retryAt: number): WarningResult {
   return { status: "deferred", detail: "GitHub comment API rate limited", retry: true, retryAt };
+}
+
+// Respect quota rejections observed by any worker on the same installation.
+async function installationDeadline(db: Queryable, installationId: number): Promise<number> {
+  const { rows } = await db.query<{ retry_at: Date }>(
+    "SELECT retry_at FROM installation_comment_cooldowns WHERE installation_id = $1 AND retry_at > now()", [installationId],
+  );
+  return rows[0]?.retry_at.getTime() ?? 0;
+}
+
+async function recordDeadline(db: Queryable, installationId: number, retryAt: number) {
+  await db.query(`INSERT INTO installation_comment_cooldowns VALUES ($1, $2)
+    ON CONFLICT (installation_id) DO UPDATE SET retry_at = GREATEST(installation_comment_cooldowns.retry_at, EXCLUDED.retry_at)`,
+    [installationId, new Date(retryAt)]);
 }

@@ -45,6 +45,23 @@ function request(opts: { id: string; event?: string; body?: object; signWith?: s
 }
 
 describe("POST /webhooks/github", () => {
+  it("repairs revocation on signed redelivery after a legacy worker ignored privacy", async () => {
+    const app = await setup().appPromise;
+    const id = "route-test-legacy";
+    const repo = 7400202;
+    try {
+      await pool.query("INSERT INTO repositories (github_id, owner, name, widget_enabled) VALUES ($1, 'legacy', 'privacy', TRUE)", [repo]);
+      await pool.query("INSERT INTO webhook_deliveries (delivery_id, event, processed_at, outcome) VALUES ($1, 'repository', now(), 'ignored')", [id]);
+      const res = await app.inject(request({ id, event: "repository", body: { repository: { id: repo, private: true } } }));
+      expect(res.statusCode).toBeLessThan(300);
+      expect((await app.inject("/widget/legacy/privacy.svg")).statusCode).toBe(404);
+    } finally {
+      await app.close();
+      await pool.query("DELETE FROM repositories WHERE github_id = $1", [repo]);
+      await pool.query("DELETE FROM repository_widget_visibility WHERE repository_github_id = $1", [repo]);
+    }
+  });
+
   it("queues a correctly signed webhook and answers 202", async () => {
     const { queued, appPromise } = setup();
     const app = await appPromise;
