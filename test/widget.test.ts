@@ -72,6 +72,25 @@ describe("GET /widget/:owner/:repo", () => {
     await app.close();
   });
 
+  it("withholds a card if visibility is revoked during rendering", async () => {
+    const app = await buildApp({
+      widgetServices: {
+        cache: { get: async (_key, load) => {
+          const svg = await load();
+          await pool.query("UPDATE repositories SET widget_enabled = FALSE WHERE github_id = $1", [1000]);
+          return svg;
+        } },
+        avatars: { getMany: async () => new Map() },
+      },
+    });
+    try {
+      expect((await app.inject("/widget/octocat/hello-world.svg")).statusCode).toBe(404);
+    } finally {
+      await pool.query("UPDATE repositories SET widget_enabled = TRUE WHERE github_id = $1", [1000]);
+      await app.close();
+    }
+  });
+
   it("rejects invalid owner names", async () => {
     const app = await buildApp();
     const res = await app.inject({ method: "GET", url: "/widget/bad_owner!/repo" });

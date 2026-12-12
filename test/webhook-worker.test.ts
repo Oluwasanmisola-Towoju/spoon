@@ -121,6 +121,27 @@ describe.skipIf(!up)("queue -> worker -> database", () => {
     expect(rows).toHaveLength(1);
   });
 
+  it("keeps the processed delivery when the receiver loses the queue acknowledgement", async () => {
+    const app = await buildApp({
+      webhookSecret: secret,
+      enqueueWebHook: async (job) => {
+        await queue.add(job);
+        await storedDelivery(job.deliveryId);
+        throw new Error("simulated acknowledgement loss");
+      },
+    });
+    try {
+      const payload = forkEvent();
+      const delivery = await deliver(app, "fork", payload);
+      expect(delivery.response.statusCode).toBe(500);
+      const repeated = await deliver(app, "fork", payload, delivery.id);
+      expect(repeated.response.json()).toEqual({ status: "duplicate" });
+      expect((await storedDelivery(delivery.id)).outcome).toBe("stored fork");
+    } finally {
+      await app.close();
+    }
+  });
+
   it("records the error for a malformed payload and does not retry it", async () => {
     const deliveryId = `worker-test-${randomUUID()}`;
     await pool.query("INSERT INTO webhook_deliveries (delivery_id, event) VALUES ($1, 'fork')", [deliveryId]);
@@ -271,11 +292,15 @@ describe.skipIf(!up)("queue -> worker -> database", () => {
       }
       const headers = !url.searchParams.has("page") && posted.length
         ? { link: `<${url.origin}${url.pathname}?page=2>; rel="next"` } : undefined;
-      return Response.json(posted.map((body) => ({ body })), { headers });
+      // A contributor's marker cannot suppress the advisory. Only this App's comment can.
+      const comments = url.pathname.includes("/issues/11/")
+        ? [{ body: MAIN_BRANCH_MARKER, performed_via_github_app: { id: 101 } }]
+        : posted.map((body) => ({ body, user: { type: "Bot", login: "spoon[bot]" } }));
+      return Response.json(comments, { headers });
     } } });
     commentApi = (installationId) => {
       expect(installationId).toBe(99);
-      return createPrCommentApi(octokit);
+      return createPrCommentApi(octokit, 100, async () => "spoon[bot]");
     };
     // Wait for the warning phase as well as the already committed stats.
     const check = async (overrides: Parameters<typeof pullRequestEvent>[0]) => {
@@ -371,6 +396,10 @@ describe.skipIf(!up)("queue -> worker -> database", () => {
       expect(posted).toHaveLength(1);
 
       // GitHub eventually exposes the accepted comment. A scheduled retry can now confirm it.
+      const merged = await deliver(app, "pull_request", appPullRequest({
+        prId: 7300014, number: 14, action: "closed", merged: true, updatedAt: "2026-04-02T00:00:00Z",
+      }));
+      await storedDelivery(merged.id);
       visible = true;
       await waitForWarning(first.id, "posted", "skipped");
       await waitForWarning(repeated.id, "posted", "skipped");
@@ -393,7 +422,7 @@ describe.skipIf(!up)("queue -> worker -> database", () => {
       }
       return Response.json({ id: 1 }, { status: 201 });
     } } });
-    commentApi = () => createPrCommentApi(octokit);
+    commentApi = () => createPrCommentApi(octokit, 100, async () => "spoon[bot]");
     const app = await buildApp({ webhookSecret: secret, enqueueWebHook: queue.add });
     try {
       const pr = appPullRequest({ prId: 7300015, number: 15 });
@@ -420,7 +449,7 @@ describe.skipIf(!up)("queue -> worker -> database", () => {
         ? Response.json({ message: "fake permission diagnostic" }, { status: 403 })
         : Response.json([]);
     } } });
-    commentApi = () => createPrCommentApi(octokit);
+    commentApi = () => createPrCommentApi(octokit, 100, async () => "spoon[bot]");
     const failures = new Map<string, number>();
     const onFailed = (job: { id?: string; attemptsMade: number } | undefined) => {
       if (job?.id) failures.set(job.id, job.attemptsMade);
@@ -526,6 +555,10 @@ describe.skipIf(!up)("queue -> worker -> database", () => {
       const merged = { prId: 7300022, number: 22, deletedFork: true };
       await check({ ...merged, action: "closed", merged: true, updatedAt: "2026-04-02T00:00:00Z" });
       await check({ ...merged, action: "labeled" }); // an older event still describes the PR as open
+      await check({ ...merged, updatedAt: "2026-04-02T00:00:00Z" }); // equal-second opening
+      const deletedAuthor = { prId: 7300024, number: 24, deletedFork: true };
+      await check({ ...deletedAuthor, action: "closed", closed: true, deletedAuthor: true });
+      await check(deletedAuthor); // a closure with no GitHub user still suppresses the stale opening
 
       expect(lookups).toEqual([18, 18, 19]);
       expect(posted.map(({ number }) => number)).toEqual([18, 18, 19]);

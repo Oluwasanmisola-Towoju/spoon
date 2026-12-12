@@ -62,7 +62,7 @@ const TRACKED_PR_ACTIONS = new Set(["opened", "reopened", "closed", "edited"]);
 function parse<T>(schema: z.ZodType<T>, payload: unknown, event: string): T {
   const result = schema.safeParse(payload);
   if (!result.success) {
-    throw new PermanentWebhookError(`Malformed ${event} payload: ${result.error.message}`);
+    throw new PermanentWebhookError(`Malformed ${event} payload`);
   }
   return result.data;
 }
@@ -84,7 +84,7 @@ async function handleFork(client: pg.PoolClient, payload: unknown): Promise<stri
     avatarUrl: event.forkee.owner.avatar_url,
   });
   await client.query(
-    `INSERT INTO forks (github_id, repository_id, forker_id) VALUES ($1, $2, $3)
+    `INSERT INTO forks (github_id, repository_id, forker_id, created_at) VALUES ($1, $2, $3, clock_timestamp())
      ON CONFLICT (github_id) DO UPDATE SET repository_id = EXCLUDED.repository_id, forker_id = EXCLUDED.forker_id`,
     [event.forkee.id, repositoryId, forkerId]
   );
@@ -101,7 +101,7 @@ async function handlePullRequest(client: pg.PoolClient, payload: unknown): Promi
   // differs from the repo it targets, or the source repo has been deleted.
   const fromFork = pr.head.repo === null || pr.head.repo.id !== pr.base.repo.id;
   if (!fromFork) return "ignored: not from a fork";
-  if (!pr.user) return "ignored: author account was deleted";
+  if (!pr.user && pr.state === "open") return "ignored: author account was deleted";
 
   // A delayed PR snapshot must not replace the total obtained from a fork event or sync.
   const repositoryId = await upsertRepository(client, {
@@ -109,16 +109,14 @@ async function handlePullRequest(client: pg.PoolClient, payload: unknown): Promi
     owner: event.repository.owner.login,
     name: event.repository.name,
   });
-  const forkerId = await upsertForker(client, {
+  // Keep a closure with a deleted author so a delayed open event cannot trigger a warning.
+  const forkerId = pr.user ? await upsertForker(client, {
     id: pr.user.id,
     login: pr.user.login,
     avatarUrl: pr.user.avatar_url,
-  });
+  }) : null;
 
-  // The WHERE clause is the out-of-order protection. If a newer event for this
-  // PR was already stored, this older one changes nothing. (GitHub timestamps
-  // have one-second resolution, so two events within the same second tie and
-  // the later-processed one wins; that is acceptable for display data.)
+  // Preserve merges and resolve equal-second snapshots in favor of closure unless explicitly reopened.
   await client.query(
     `INSERT INTO pull_requests
        (github_id, repository_id, forker_id, number, title, state, merged_at, created_at, source_updated_at)
@@ -128,8 +126,12 @@ async function handlePullRequest(client: pg.PoolClient, payload: unknown): Promi
        state = EXCLUDED.state,
        merged_at = EXCLUDED.merged_at,
        source_updated_at = EXCLUDED.source_updated_at
-     WHERE pull_requests.source_updated_at IS NULL
-        OR EXCLUDED.source_updated_at >= pull_requests.source_updated_at`,
+     WHERE pull_requests.state <> 'merged' AND (
+       pull_requests.source_updated_at IS NULL
+       OR EXCLUDED.source_updated_at > pull_requests.source_updated_at
+       OR (EXCLUDED.source_updated_at = pull_requests.source_updated_at
+           AND (EXCLUDED.state <> 'open' OR pull_requests.state = 'open' OR $10 = 'reopened'))
+     )`,
     [
       pr.id,
       repositoryId,
@@ -140,6 +142,7 @@ async function handlePullRequest(client: pg.PoolClient, payload: unknown): Promi
       pr.merged_at ?? null,
       pr.created_at,
       pr.updated_at,
+      event.action,
     ]
   );
   return "stored pull request";
@@ -150,6 +153,11 @@ export async function processWebhook(db: pg.Pool, job: WebhookJob): Promise<stri
   const client = await db.connect();
   try {
     await client.query("BEGIN");
+    // A queued job can outlive the receiver's delivery row during an upgrade or lost acknowledgement.
+    await client.query(
+      `INSERT INTO webhook_deliveries (delivery_id, event) VALUES ($1, $2)
+       ON CONFLICT (delivery_id) DO NOTHING`, [job.deliveryId, job.event]
+    );
     const stored = await client.query<{ outcome: string | null; processed_at: Date | null }>(
       `SELECT outcome, processed_at FROM webhook_deliveries WHERE delivery_id = $1 FOR UPDATE`,
       [job.deliveryId],
@@ -160,24 +168,28 @@ export async function processWebhook(db: pg.Pool, job: WebhookJob): Promise<stri
       return previous.outcome;
     }
 
-    // Record private observations within the same transaction as any stats.
+    // A private visibility observation is authoritative even when the stats fields are incomplete.
     const visibility = privateRepositorySchema.safeParse(job.payload);
-    if (visibility.success) await recordPrivateRepository(client, visibility.data.repository.id);
-
     let outcome: string;
-    switch (job.event) {
-      case "fork":
-        outcome = await handleFork(client, job.payload);
-        break;
-      case "pull_request":
-        outcome = await handlePullRequest(client, job.payload);
-        break;
-      default:
-        outcome = visibility.success ? "disabled private widget" : `ignored: event "${job.event}" is not handled`;
+    if (visibility.success) {
+      await recordPrivateRepository(client, visibility.data.repository.id);
+      outcome = "disabled private widget";
+    } else {
+      switch (job.event) {
+        case "fork":
+          outcome = await handleFork(client, job.payload);
+          break;
+        case "pull_request":
+          outcome = await handlePullRequest(client, job.payload);
+          break;
+        default:
+          outcome = `ignored: event "${job.event}" is not handled`;
+      }
     }
 
     await client.query(
-      `UPDATE webhook_deliveries SET processed_at = now(), outcome = $2, error = NULL WHERE delivery_id = $1`,
+      `UPDATE webhook_deliveries SET processed_at = now(), queued_at = COALESCE(queued_at, now()),
+       outcome = $2, error = NULL WHERE delivery_id = $1`,
       [job.deliveryId, outcome],
     );
     await client.query("COMMIT");

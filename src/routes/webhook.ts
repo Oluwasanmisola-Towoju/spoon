@@ -28,7 +28,11 @@ const webhookRoutes: FastifyPluginAsync<WebhookRouteOptions> = async (app, { sec
       return reply.status(503).send({ error: "Webhook receiver is not configured" });
     }
 
-    const rawBody = request.body as Buffer;
+    // Fastify also accepts text/plain by default. Only the raw JSON parser yields a Buffer.
+    const rawBody = request.body;
+    if (!Buffer.isBuffer(rawBody)) {
+      return reply.status(415).send({ error: "Expected an application/json webhook body" });
+    }
     const signature = request.headers["x-hub-signature-256"];
     if (!verifySignature(secret, rawBody, typeof signature === "string" ? signature : undefined)) {
       return reply.status(401).send({ error: "Invalid signature" });
@@ -56,24 +60,25 @@ const webhookRoutes: FastifyPluginAsync<WebhookRouteOptions> = async (app, { sec
       ? (payload as { action: string }).action
       : null;
 
-    // DEDUPLICATION: the primary key on delivery_id makes a repeat insert do
-    // nothing, and RETURNING gives us zero rows when that happens.
-    const inserted = await app.db.query(
+    // Leave an unacknowledged delivery eligible for redelivery. If Redis accepted an earlier
+    // request, BullMQ coalesces both enqueue attempts using the same delivery ID.
+    await app.db.query(
       `INSERT INTO webhook_deliveries (delivery_id, event, action) VALUES ($1, $2, $3)
-       ON CONFLICT (delivery_id) DO NOTHING RETURNING delivery_id`,
+       ON CONFLICT (delivery_id) DO NOTHING`,
       [deliveryId, event, action]
     );
-    if (inserted.rowCount === 0) return reply.status(200).send({ status: "duplicate" });
+    const accepted = await app.db.query(
+      `SELECT 1 FROM webhook_deliveries WHERE delivery_id = $1
+       AND (queued_at IS NOT NULL OR processed_at IS NOT NULL)`, [deliveryId]
+    );
+    if (accepted.rowCount) return reply.status(200).send({ status: "duplicate" });
 
-    try {
-      await app.enqueueWebhook({ deliveryId, event, payload });
-    } catch (error) {
-      // If we recorded the delivery but couldn't queue it, forget the record.
-      // Otherwise GitHub's retry would be treated as a duplicate and the
-      // event would be lost forever. Then answer 500 so GitHub retries.
-      await app.db.query("DELETE FROM webhook_deliveries WHERE delivery_id = $1", [deliveryId]);
-      throw error;
-    }
+    // Persist the acknowledgement only after Redis has confirmed enqueueing.
+    await app.enqueueWebhook({ deliveryId, event, payload });
+    await app.db.query(
+      "UPDATE webhook_deliveries SET queued_at = now() WHERE delivery_id = $1 AND queued_at IS NULL",
+      [deliveryId]
+    );
 
     // 202 Accepted: "received, will be processed later". GitHub only waits
     // 10 seconds for an answer, which is exactly why work happens in a queue.

@@ -70,11 +70,18 @@ export async function getPublicWidgetSvg(
 
     // An owner/name can be reused. The internal ID isolates cache entries across repositories.
     const key = `widget:${found.id}:${theme}`;
-    return services.cache.get(key, async () => {
+    const svg = await services.cache.get(key, async () => {
         const data = await loadWidgetData(db, found);
         const avatars = await services.avatars.getMany(data.topForkers.map((forker) => forker.login));
         return renderWidget(data, theme, avatars);
     }, found.widget_revision);
+    // A privacy event can commit while Redis, PostgreSQL, or the avatar fetch is in flight.
+    const current = await db.query(
+        `SELECT 1 FROM repositories WHERE id = $1 AND widget_enabled
+         AND lower(owner) = lower($2) AND lower(name) = lower($3)`, [found.id, owner, repo],
+    );
+    if (!current.rowCount) throw new RepoNotTrackedError("Repository not tracked by Spoon");
+    return svg;
 }
 
 // Internal readers can inspect stats for repositories without a public card.

@@ -18,7 +18,7 @@ export interface UserRecord {
 }
 
 // A confirmed private repository loses public access regardless of cached cards.
-export async function disableWidget(db: pg.Pool, githubId: number): Promise<void> {
+export async function disableWidget(db: pg.Pool, githubId: number | string): Promise<void> {
     const client = await db.connect();
     try {
         // Serialize privacy observations with backfills, then disable any card that already exists.
@@ -34,7 +34,7 @@ export async function disableWidget(db: pg.Pool, githubId: number): Promise<void
 }
 
 // Record visibility and disable the widget in the caller's transaction.
-export async function recordPrivateRepository(client: pg.PoolClient, githubId: number): Promise<void> {
+export async function recordPrivateRepository(client: pg.PoolClient, githubId: number | string): Promise<void> {
     await client.query(
         `INSERT INTO repository_widget_visibility (repository_github_id, private_observed_at)
          VALUES ($1, clock_timestamp())

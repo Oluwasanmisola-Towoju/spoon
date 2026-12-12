@@ -22,18 +22,39 @@ export async function syncRepository(
 ): Promise<SyncSummary> {
     // Keep a database-clock timestamp from before the visibility request so a later private observation wins.
     const { rows: [start] } = await db.query<{ started_at: string }>("SELECT clock_timestamp()::text AS started_at");
-    const repoInfo = await github.getRepo(owner, repo);
-    // Disable a previously public card before requesting any repository history.
-    if (repoInfo.private !== false) {
-        await disableWidget(db, repoInfo.id);
-        throw new RepoNotFoundError(owner, repo);
+    let repoInfo;
+    let forks;
+    let prs;
+    try {
+        // Disable a previously public card before requesting any repository history.
+        repoInfo = await github.getRepo(owner, repo);
+        if (repoInfo.private !== false) {
+            await disableWidget(db, repoInfo.id);
+            throw new RepoNotFoundError(owner, repo);
+        }
+        // The fork and PR lists can be fetched independently.
+        [forks, prs] = await Promise.all([
+            github.listForks(owner, repo),
+            github.listForkPullRequests(owner, repo, repoInfo.id),
+        ]);
+        // The slug and visibility may have changed during pagination.
+        const current = await github.getRepo(owner, repo);
+        if (current.private !== false || current.id !== repoInfo.id) throw new RepoNotFoundError(owner, repo);
+    } catch (error) {
+        if (error instanceof RepoNotFoundError) {
+            if (repoInfo?.private === false) {
+                await disableWidget(db, repoInfo.id);
+            } else if (!repoInfo) {
+                // GitHub returns the same 404 for a missing repo and a private repo the token cannot see.
+                const known = await db.query<{ github_id: string }>(
+                    `SELECT github_id FROM repositories WHERE lower(owner) = lower($1) AND lower(name) = lower($2)`,
+                    [owner, repo],
+                );
+                if (known.rows[0]) await disableWidget(db, known.rows[0].github_id);
+            }
+        }
+        throw error;
     }
-
-    // the fork list and PR list don't depend on each other, so we can fetch them in parallel
-    const [forks, prs] = await Promise.all([
-        github.listForks(owner, repo),
-        github.listForkPullRequests(owner, repo, repoInfo.id)
-    ]);
 
     // since a person can show up as a fork owner AND as a PR author, we de-duplicate by GH using a Map keyed by user ID
     const people = new Map<number, GitHubUser>();
@@ -121,8 +142,12 @@ export async function syncRepository(
                 source_updated_at = EXCLUDED.source_updated_at
                 -- webhooks may have delivered something newer than this sync saw.
                 -- never let older data overwrite newer data.
-                WHERE pull_requests.source_updated_at IS NULL
-                    OR EXCLUDED.source_updated_at >= pull_requests.source_updated_at`,
+                WHERE pull_requests.state <> 'merged' AND (
+                    pull_requests.source_updated_at IS NULL
+                    OR EXCLUDED.source_updated_at > pull_requests.source_updated_at
+                    OR (EXCLUDED.source_updated_at = pull_requests.source_updated_at
+                        AND (EXCLUDED.state <> 'open' OR pull_requests.state = 'open'))
+                )`,
                 [
                 repositoryId,
                 prs.items.map((p) => p.id),
@@ -138,9 +163,10 @@ export async function syncRepository(
         }
 
         if (forks.complete) {
+            // A fork recorded after the listing began may be absent from the older snapshot.
             await client.query(
-                `DELETE FROM forks WHERE repository_id = $1 AND github_id <> ALL($2::bigint[])`,
-                [repositoryId, forks.items.map((f) => f.id)]
+                `DELETE FROM forks WHERE repository_id = $1 AND github_id <> ALL($2::bigint[]) AND created_at <= $3`,
+                [repositoryId, forks.items.map((f) => f.id), start.started_at]
             );
         }
 

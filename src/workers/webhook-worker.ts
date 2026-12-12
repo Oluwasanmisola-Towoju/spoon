@@ -51,8 +51,20 @@ export function createWebhookWorker(db: pg.Pool, redisUrl: string, options: Work
                 return outcome;
             }
             catch (error) {
-                if (error instanceof PermanentWebhookError) throw new UnrecoverableError(error.message);
-                throw error;
+                // Keep backend diagnostics and payload values out of BullMQ, PostgreSQL, and logs.
+                if (error instanceof DelayedError || error instanceof PermanentWarningError) throw error;
+                const permanent = error instanceof PermanentWebhookError;
+                const detail = permanent ? error.message : "Webhook processing failed";
+                try {
+                    // Await failure recording before BullMQ can start a retry that clears the error.
+                    await db.query(
+                        "UPDATE webhook_deliveries SET error = $2 WHERE delivery_id = $1 AND processed_at IS NULL",
+                        [job.data.deliveryId, detail],
+                    );
+                } catch {
+                    console.error("[worker] could not record webhook processing failure");
+                }
+                throw permanent ? new UnrecoverableError(detail) : new Error(detail);
             }
         },
         { connection, concurrency: options.concurrency ?? 5 }
@@ -60,21 +72,18 @@ export function createWebhookWorker(db: pg.Pool, redisUrl: string, options: Work
 
     worker.on("failed", (job, error) => {
         if (error instanceof PermanentWarningError) return;
-        console.error(`[worker] job ${job?.id} failed: ${error.message}`);
-        if (job?.data.deliveryId) {
-            db.query("UPDATE webhook_deliveries SET error = $2 WHERE delivery_id = $1", [
-                job.data.deliveryId,
-                error.message.slice(0, 1000)
-            ]).catch((e: Error) => console.error("[worker] could not record failure:", e.message));
-        }
+        console.error("[worker] webhook job failed");
     });
-    worker.on("error", (error) => console.error("[worker] error:", error.message));
+    worker.on("error", () => console.error("[worker] queue error"));
 
     return {
         worker,
         async close() {
-            await worker.close(); // waits for in flight jobs to finish
-            connection.disconnect();
+            try {
+                await worker.close(); // waits for in flight jobs to finish
+            } finally {
+                connection.disconnect();
+            }
         }
     };
 }

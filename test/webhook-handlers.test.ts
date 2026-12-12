@@ -3,7 +3,7 @@ import { beforeAll, afterAll, afterEach, describe, it, expect } from "vitest";
 import { env } from "../src/config/env.js";
 import { migrate } from "../src/db/migrate.js";
 import { PermanentWebhookError, processWebhook } from "../src/services/webhook-handlers.js";
-import { getWidgetData } from "../src/services/widget-data.js";
+import { getWidgetData, getPublicWidgetSvg } from "../src/services/widget-data.js";
 import { DEMO_REPO, forkEvent, pullRequestEvent } from "./fixtures/webhook.js";
 
 const pool = new pg.Pool({ connectionString: env.DATABASE_URL });
@@ -14,6 +14,7 @@ beforeAll(async () => {
 // Deleting the repo cascades to its forks and pull requests.
 afterEach(async () => {
   await pool.query("DELETE FROM repositories WHERE github_id = $1", [DEMO_REPO.id]);
+  await pool.query("DELETE FROM repository_widget_visibility WHERE repository_github_id = $1", [DEMO_REPO.id]);
   await pool.query("DELETE FROM webhook_deliveries WHERE delivery_id LIKE 'handler-test-%'");
 });
 afterAll(async () => {
@@ -33,6 +34,23 @@ const prState = async () =>
   (await pool.query("SELECT state, merged_at, title FROM pull_requests WHERE github_id = 7300001")).rows[0];
 
 describe("fork events", () => {
+  it("records a queued delivery even if the receiver did not retain its row", async () => {
+    const job = { deliveryId: "handler-test-no-row", event: "fork", payload: forkEvent() };
+    await processWebhook(pool, job);
+    await processWebhook(pool, job);
+    const { rows } = await pool.query("SELECT outcome FROM webhook_deliveries WHERE delivery_id = $1", [job.deliveryId]);
+    expect(rows).toEqual([{ outcome: "stored fork" }]);
+  });
+
+  it("revokes an existing widget even when private fork stats are incomplete", async () => {
+    await run("fork", forkEvent());
+    await pool.query("UPDATE repositories SET widget_enabled = TRUE WHERE github_id = $1", [DEMO_REPO.id]);
+    await run("fork", { repository: { id: DEMO_REPO.id, private: true } });
+    await expect(getPublicWidgetSvg(pool, {
+      cache: { get: (_key, load) => load() },
+      avatars: { getMany: async () => new Map() },
+    }, DEMO_REPO.owner, DEMO_REPO.name, "dark")).rejects.toMatchObject({ statusCode: 404 });
+  });
   it("stores the repo, the person and the fork, and the widget shows them", async () => {
     const { outcome, deliveryId } = await run("fork", forkEvent());
     expect(outcome).toBe("stored fork");

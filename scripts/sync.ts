@@ -37,7 +37,7 @@ try {
     }
 }
 catch (error) {
-    // expected problems get a friendly one-liner, unexpected problems get a stack trace
+    // Dependency errors can include request headers or PostgreSQL connection details.
     if (
         error instanceof RepoNotFoundError ||
         error instanceof BadCredentialsError ||
@@ -46,7 +46,7 @@ catch (error) {
         console.error(error.message);
     }
     else {
-        console.error(error);
+        console.error("Repository sync failed");
     }
     process.exitCode = 1;
 }

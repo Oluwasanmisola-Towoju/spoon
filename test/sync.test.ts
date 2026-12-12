@@ -5,7 +5,9 @@ import { buildApp } from "../src/app.js";
 import { RepoNotFoundError } from "../src/services/github.js";
 import { migrate } from "../src/db/migrate.js";
 import { syncRepository } from "../src/services/sync.js";
+import { processWebhook } from "../src/services/webhook-handlers.js";
 import { getWidgetData } from "../src/services/widget-data.js";
+import { forkEvent } from "./fixtures/webhook.js";
 import type { Fetched, GitHubClient, GitHubFork, GitHubPullRequest, GitHubRepo } from "../src/types/github.js";
 
 const pool = new pg.Pool({ connectionString: env.DATABASE_URL });
@@ -21,6 +23,7 @@ beforeAll(async () => {
 // Wipe whatever a test created. Deleting the repo cascades to forks and PRs.
 afterEach(async () => {
   await pool.query("DELETE FROM repositories WHERE lower(owner) = lower($1)", [OWNER]);
+  await pool.query("DELETE FROM repository_widget_visibility WHERE repository_github_id = $1", [REPO_ID]);
 });
 
 afterAll(async () => {
@@ -73,6 +76,18 @@ const count = async (table: string) =>
   );
 
 describe("syncRepository", () => {
+  it("hides a previously public widget if GitHub can no longer find the repository", async () => {
+    const client = fakeClient({ forks: [fork(1)], prs: [] });
+    const app = await buildApp();
+    try {
+      await syncRepository(pool, client, OWNER, "demo");
+      client.getRepo = async () => { throw new RepoNotFoundError(OWNER, "demo"); };
+      await expect(syncRepository(pool, client, OWNER, "demo")).rejects.toBeInstanceOf(RepoNotFoundError);
+      expect((await app.inject(`/widget/${OWNER}/demo.svg`)).statusCode).toBe(404);
+    } finally {
+      await app.close();
+    }
+  });
   it("serves a public backfill at the embed URL and hides it if GitHub reports the repo is private", async () => {
     // A private result must stop the backfill before any fork or PR requests.
     const publicRepo = fakeClient({ forks: [fork(1)], prs: [pullRequest(1, 1, "merged")] });
@@ -137,6 +152,26 @@ describe("syncRepository", () => {
     // Complete list without fork 2: now it really is gone.
     await syncRepository(pool, fakeClient({ forks: [fork(1)], prs: [] }), OWNER, "demo");
     expect(await count("forks")).toBe(1);
+  });
+
+  it("preserves a fork delivered during a complete listing that does not contain it", async () => {
+    const client = fakeClient({ forks: [fork(1)], prs: [] });
+    const listForks = client.listForks;
+    const deliveryId = "sync-test-live-fork";
+    client.listForks = async (...args) => {
+      await processWebhook(pool, { deliveryId, event: "fork", payload: forkEvent({
+        repo: { id: REPO_ID, owner: OWNER, name: "demo", forksCount: 2 },
+        forkId: 9_200_002, forkerId: 9_100_002, forkerLogin: "live-forker",
+      }) });
+      return listForks(...args);
+    };
+    try {
+      await syncRepository(pool, client, OWNER, "demo");
+      expect((await getWidgetData(pool, OWNER, "demo"))?.topForkers.map(({ login }) => login))
+        .toEqual(["forker1", "live-forker"]);
+    } finally {
+      await pool.query("DELETE FROM webhook_deliveries WHERE delivery_id = $1", [deliveryId]);
+    }
   });
 
   it("replaces a stale row that holds the same owner/name under a different GitHub id", async () => {

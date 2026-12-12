@@ -1,5 +1,5 @@
 import { Queue } from "bullmq";
-import { createRedisConnection } from "./connections.js";
+import { Redis } from "ioredis";
 import type { WebhookJob } from "../types/webhook.js";
 
 export const WEBHOOK_QUEUE_NAME = "github-webhooks";
@@ -10,7 +10,8 @@ export interface WebhookQueue {
 }
 
 export function createWebhookQueue(redisUrl: string, queueName = WEBHOOK_QUEUE_NAME): WebhookQueue {
-    const connection = createRedisConnection(redisUrl);
+    // A producer serves HTTP requests. Bound enqueue time independently of BullMQ's blocking worker connection.
+    const connection = new Redis(redisUrl, { maxRetriesPerRequest: 1, commandTimeout: 5_000 });
     const queue = new Queue<WebhookJob>(queueName, {
         connection,
         defaultJobOptions: {
@@ -21,15 +22,19 @@ export function createWebhookQueue(redisUrl: string, queueName = WEBHOOK_QUEUE_N
         }
     });
 
-    queue.on("error", (error) => console.error("[webhook-queue]", error.message));
+    // Redis error objects can carry command arguments.
+    queue.on("error", () => console.error("[webhook-queue] Redis error"));
 
     return {
         async add(job) {
             await queue.add(job.event, job, { jobId: job.deliveryId });
         },
         async close() {
-            await queue.close();
-            connection.disconnect();
+            try {
+                await queue.close();
+            } finally {
+                connection.disconnect();
+            }
         }
     }
 };

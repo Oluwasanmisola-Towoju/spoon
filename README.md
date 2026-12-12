@@ -75,6 +75,8 @@ A widget request checks the repository's visibility and stats revision in Postgr
 
 GitHub webhooks arrive at `POST /webhooks/github`. The server verifies the HMAC signature over the raw body, deduplicates by delivery ID, puts the job on a BullMQ queue and answers `202`. The worker commits stats before checking for advisories. In `webhook_deliveries`, `outcome` describes ingestion, and `warning_outcome` and `warning_detail` describe the GitHub comment. A warning can be posted, skipped, deferred, failed, or unresolved. Spoon retries temporary failures and waits for GitHub's indicated retry time when rate limited. An unconfirmed post is retried through marker lookup so it cannot produce a second comment.
 
+An unacknowledged queue submission remains eligible for GitHub redelivery under the same delivery ID. When reconciling a comment, Spoon verifies that the hidden marker belongs to its own GitHub App.
+
 ## Local verification
 
 Start the Compose services and wait for PostgreSQL and Redis to accept connections. Run `pnpm db:migrate`, `pnpm typecheck`, `pnpm test`, and `pnpm build` from a clean `dist` directory. The worker tests require reachable Redis and exercise signed webhooks, both widget themes, and both advisories using simulated GitHub responses. A skipped worker suite leaves the local workflow unverified.
@@ -83,7 +85,7 @@ Start the built processes with local environment values and check `/health` and 
 
 ## Known limitations
 
-A sync reads up to the newest 1,000 forks and 1,000 pull requests. Pull request authors who haven't forked count toward the merged total. GitHub's image proxy can keep a card cached after Spoon has refreshed it. Two pull request events with identical one-second timestamps can't be ordered against each other.
+A sync reads up to the newest 1,000 forks and 1,000 pull requests. Pull request authors who haven't forked count toward the merged total. GitHub's image proxy may retain a card it already cached, including after Spoon revokes access at the origin. When pull request events share a timestamp, Spoon preserves a recorded merge and gives closure priority over a stale opening.
 
 ## Build phases
 
