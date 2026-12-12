@@ -1,7 +1,7 @@
 import { readFileSync } from "node:fs";
 import { Octokit } from "@octokit/rest";
 import { createAppAuth } from "@octokit/auth-app";
-import type { PrCommentApi } from "./pr-checks.js";
+import { CommentRateLimitError, CommentRejectedError, type PrCommentApi } from "./pr-checks.js";
 
 export function readPrivateKey(path: string): string {
     try {
@@ -26,7 +26,9 @@ export function createInstallationClients(
     appId: number,
     privateKey: string
 ): (installationId: number) => Octokit {
-    const clients = new Map<number, Octokit>() {
+    // Reuse the authenticated client for subsequent jobs for the same installation.
+    const clients = new Map<number, Octokit>();
+    return (installationId) => {
         let client = clients.get(installationId);
         if (!client) {
             client = new Octokit({
@@ -42,21 +44,53 @@ export function createInstallationClients(
 export function createPrCommentApi(octokit: Octokit): PrCommentApi {
     return {
         async hasComment(owner, repo, number, marker) {
-            const comments = await octokit.paginate(octokit.rest.issues.listComments, {
-                owner, 
-                repo,
-                issue_number: number.
-                per_page: 100
-            });
-            return comments.some((comment) => comment.body?.includes(marker));
-        },
-        async createComment(owner, repo, number, body) {
-            await octokit.rest.issues.createComment({
+            // A matching marker is enough to suppress a post, so stop fetching pages as soon as it is found.
+            const pages = octokit.paginate.iterator(octokit.rest.issues.listComments, {
                 owner,
                 repo,
                 issue_number: number,
-                body
+                per_page: 100
             });
+            try {
+                for await (const { data } of pages) {
+                    if (data.some((comment) => comment.body?.includes(marker))) return true;
+                }
+                return false;
+            } catch (error) {
+                throwCommentError(error);
+            }
+        },
+        async createComment(owner, repo, number, body) {
+            try {
+                await octokit.rest.issues.createComment({ owner, repo, issue_number: number, body });
+            } catch (error) {
+                throwCommentError(error);
+            }
         }
     };
+}
+
+// GitHub uses Retry-After for secondary limits and an epoch reset time for exhausted quotas.
+function throwCommentError(error: unknown): never {
+    const failure = error as { status?: number; message?: string; response?: { headers?: Record<string, string> } } | null;
+    const headers = failure?.response?.headers ?? {};
+    const retryAfter = headers["retry-after"];
+    const exhausted = headers["x-ratelimit-remaining"] === "0";
+    if (failure?.status === 429 || (failure?.status === 403 && (retryAfter || exhausted || /secondary rate limit/i.test(failure.message ?? "")))) {
+        const now = Date.now();
+        const seconds = Number(retryAfter);
+        const resetAt = exhausted ? Number(headers["x-ratelimit-reset"]) * 1000 : NaN;
+        const retryAt = Math.max(
+            now,
+            Number.isFinite(seconds) && seconds >= 0 ? now + seconds * 1000 : 0,
+            Number.isFinite(resetAt) ? resetAt : 0,
+        );
+        throw new CommentRateLimitError(retryAt > now ? retryAt : now + 60_000);
+    }
+    const status = failure?.status;
+    if (status && status >= 400 && status < 500 && ![408, 409, 425].includes(status)) {
+        throw new CommentRejectedError(status);
+    }
+    // Transport failures and server errors cannot establish whether a write reached GitHub.
+    throw new Error("GitHub comment API request failed");
 }

@@ -3,20 +3,28 @@ import type { WidgetData } from "../types/widget.js";
 
 const TOP_FORKER_LIMIT = 5;
 
-// fetch everything widget needs for one repo
-export async function getWidgetData(
-    db: pg.Pool,
-    owner: string,
-    repo: string
-): Promise<WidgetData | null> {
+interface WidgetRepository {
+    id: string;
+    owner: string;
+    name: string;
+    forks_count: number | null;
+    widget_enabled: boolean;
+    widget_revision: string;
+}
+
+// Look up current visibility even when the card is already cached.
+export async function findWidgetRepository(db: pg.Pool, owner: string, repo: string) {
     // find the repo, using lower() matches index from migration, lookups become case-insensitive and fast
-    const repoResult = await db.query<{ id: string; owner: string; name: string; forks_count: number | null }>(
-        `SELECT id, owner, name, forks_count FROM repositories
+    const repoResult = await db.query<WidgetRepository>(
+        `SELECT id, owner, name, forks_count, widget_enabled, widget_revision FROM repositories
         WHERE lower(owner) = lower($1) AND lower(name) = lower($2)`,
         [owner, repo]
     );
-    const found = repoResult.rows[0];
-    if (!found) return null;
+    return repoResult.rows[0];
+}
+
+// Fetch the counts and ranks only when a card needs rendering.
+export async function loadWidgetData(db: pg.Pool, found: WidgetRepository): Promise<WidgetData> {
 
     const [forkCount, mergedCount, top] = await Promise.all([
         db.query<{ n: string }>(`SELECT count(*) AS n FROM forks WHERE repository_id = $1`, [found.id]),
@@ -45,4 +53,10 @@ export async function getWidgetData(
         mergedPrTotal: Number(mergedCount.rows[0].n),
         topForkers: top.rows.map((r) => ({ login: r.login, mergedPrCount: Number(r.merged) }))
     };
+}
+
+// Internal readers can inspect stats for repositories without a public card.
+export async function getWidgetData(db: pg.Pool, owner: string, repo: string): Promise<WidgetData | null> {
+    const found = await findWidgetRepository(db, owner, repo);
+    return found ? loadWidgetData(db, found) : null;
 }

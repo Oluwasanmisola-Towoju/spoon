@@ -96,14 +96,13 @@ describe("GET /widget/:owner/:repo", () => {
       },
     });
 
-    const found = await app.inject({ method: "GET", url: "/widget/spoon-demo/hello-world.svg" });
+    const found = await app.inject({ method: "GET", url: "/widget/octocat/hello-world.svg" });
     const missing = await app.inject({ method: "GET", url: "/widget/nobody/nothing" });
 
     expect(found.statusCode).toBe(200);
     expect(missing.statusCode).toBe(404);
     expect(keys).toEqual([
-      "widget:spoon-demo/hello-world:dark",
-      "widget:nobody/nothing:dark",
+      expect.stringMatching(/^widget:\d+:dark$/),
     ]);
     await app.close();
   });

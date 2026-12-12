@@ -16,6 +16,11 @@ export interface UserRecord {
     avatarUrl?: string | null;
 }
 
+// A confirmed private repository loses public access regardless of cached cards.
+export async function disableWidget(db: Queryable, githubId: number): Promise<void> {
+    await db.query("UPDATE repositories SET widget_enabled = FALSE WHERE github_id = $1", [githubId]);
+}
+
 // insert or update a repo and return the internal id for it
 // decided to store it here instead of copy pasting it into the REST sync and webhandlers
 export async function upsertRepository(db: Queryable, repo: RepoRecord): Promise<string> {
@@ -27,7 +32,8 @@ export async function upsertRepository(db: Queryable, repo: RepoRecord): Promise
     );
 
     // COALESCE keeps the old forks_count when the caller doesn't know a new one,
-    // so an event that omits the number can't blank out a good value.
+    // so an event that omits the number can't blank out a good value. Incrementing
+    // the revision in the same transaction publishes the new stats to both themes.
     const result = await db.query<{ id: string }>(
     `INSERT INTO repositories (github_id, owner, name, forks_count)
         VALUES ($1, $2, $3, $4)
@@ -35,6 +41,7 @@ export async function upsertRepository(db: Queryable, repo: RepoRecord): Promise
         owner = EXCLUDED.owner,
         name = EXCLUDED.name,
         forks_count = COALESCE(EXCLUDED.forks_count, repositories.forks_count),
+        widget_revision = repositories.widget_revision + 1,
         updated_at = now()
         RETURNING id`,
     [repo.id, repo.owner, repo.name, repo.forksCount ?? null]

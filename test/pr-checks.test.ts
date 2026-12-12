@@ -1,10 +1,19 @@
 // test/pr-checks.test.ts
-import { describe, expect, it } from "vitest";
+import pg from "pg";
+import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { env } from "../src/config/env.js";
+import { migrate } from "../src/db/migrate.js";
 import {
   MAIN_BRANCH_MARKER,
   runPullRequestChecks,
   type PrCommentApi,
 } from "../src/services/pr-checks.js";
+
+// Use the same durable warning store as the worker and reset only this fixture's PRs.
+const pool = new pg.Pool({ connectionString: env.DATABASE_URL });
+beforeAll(async () => { await migrate(pool); });
+beforeEach(async () => { await pool.query("DELETE FROM pull_request_warnings WHERE repository_github_id = $1", [111]); });
+afterAll(() => pool.end());
 
 // A fork PR from the contributor's "main" by default. Overrides change one thing.
 function payload(overrides: { action?: string; headRef?: string; headRepoId?: number | null } = {}) {
@@ -13,7 +22,10 @@ function payload(overrides: { action?: string; headRef?: string; headRepoId?: nu
     action: overrides.action ?? "opened",
     installation: { id: 99 },
     pull_request: {
+      id: 50111,
       number: 5,
+      state: "open",
+      updated_at: "2026-04-01T00:00:00Z",
       user: { login: "contributor" },
       head: {
         ref: overrides.headRef ?? "main",
@@ -39,9 +51,9 @@ function fakeApi(alreadyCommented = false) {
 describe("runPullRequestChecks", () => {
   it("comments once on a fork PR opened from the fork's default branch", async () => {
     const { apiFor, posted } = fakeApi();
-    const outcome = await runPullRequestChecks(apiFor, payload());
+    const outcome = await runPullRequestChecks(pool, apiFor, payload());
 
-    expect(outcome).toBe("checks done: posted default-branch warning");
+    expect(outcome).toEqual({ status: "posted", detail: "posted default-branch warning" });
     expect(posted).toHaveLength(1);
     expect(posted[0]).toContain(MAIN_BRANCH_MARKER);
     expect(posted[0]).toContain("@contributor");
@@ -49,30 +61,30 @@ describe("runPullRequestChecks", () => {
 
   it("stays quiet when the fork PR comes from a feature branch", async () => {
     const { apiFor, posted } = fakeApi();
-    await runPullRequestChecks(apiFor, payload({ headRef: "fix-typo" }));
+    await runPullRequestChecks(pool, apiFor, payload({ headRef: "fix-typo" }));
     expect(posted).toHaveLength(0);
   });
 
   it("ignores branches inside the same repository (not a fork)", async () => {
     const { apiFor, posted } = fakeApi();
-    await runPullRequestChecks(apiFor, payload({ headRepoId: 111 }));
+    await runPullRequestChecks(pool, apiFor, payload({ headRepoId: 111 }));
     expect(posted).toHaveLength(0);
   });
 
   it("does not post twice when the warning is already there", async () => {
     const { apiFor, posted } = fakeApi(true);
-    const outcome = await runPullRequestChecks(apiFor, payload());
-    expect(outcome).toBe("checks done: warning already posted");
+    const outcome = await runPullRequestChecks(pool, apiFor, payload());
+    expect(outcome).toEqual({ status: "skipped", detail: "warning already posted" });
     expect(posted).toHaveLength(0);
   });
 
-  it("only acts on 'opened', and survives deleted forks and junk payloads", async () => {
+  it("stays quiet on a closed PR and skips unusable payloads", async () => {
     const { apiFor, posted } = fakeApi();
-    await runPullRequestChecks(apiFor, payload({ action: "closed" }));
-    await runPullRequestChecks(apiFor, payload({ headRepoId: null })); // fork deleted
-    expect(await runPullRequestChecks(apiFor, { nonsense: true })).toBe(
-      "checks skipped: payload not usable",
-    );
+    await runPullRequestChecks(pool, apiFor, payload({ action: "closed" }));
+    await runPullRequestChecks(pool, apiFor, payload({ action: "closed", headRepoId: null }));
+    expect(await runPullRequestChecks(pool, apiFor, { nonsense: true })).toEqual({
+      status: "skipped", detail: "payload not usable",
+    });
     expect(posted).toHaveLength(0);
   });
 });

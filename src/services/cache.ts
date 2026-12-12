@@ -12,6 +12,7 @@ export interface CacheOptions {
 interface Envelope<T> {
     value: T;
     storedAt: number;
+    revision?: string;
 }
 
 export class SwrCache {
@@ -27,14 +28,25 @@ export class SwrCache {
         this.onError = options.onError ?? (() => {});
     }
 
-    async get<T>(key: string, loader: () => Promise<T>): Promise<T> {
+    async get<T>(key: string, loader: () => Promise<T>, revision?: string): Promise<T> {
         const cached = await this.read<T>(key);
 
-        if (!cached) return this.refresh(key, loader);
+        // A committed revision needs a synchronous refresh even if the entry is still fresh.
+        if (!cached) return this.refresh(key, loader, revision);
+        if (cached.revision !== revision) {
+            try {
+                return await this.refresh(key, loader, revision);
+            }
+            catch (error) {
+                // Keep the previous good SVG and retry the new revision on a later request.
+                this.onError(`revision refresh failed for ${key}`, error);
+                return cached.value;
+            }
+        }
 
         const ageSeconds = (this.now() - cached.storedAt) / 1000;
         if (ageSeconds > this.options.freshSeconds) {
-            void this.refresh(key, loader).catch((error) =>
+            void this.refresh(key, loader, revision).catch((error) =>
                 this.onError(`background refresh failed for ${key}`, error)
             );
         }
@@ -53,13 +65,15 @@ export class SwrCache {
         }
     }
 
-    private refresh<T>(key: string, loader: () => Promise<T>): Promise<T> {
-        const running = this.inFlight.get(key);
+    private refresh<T>(key: string, loader: () => Promise<T>, revision?: string): Promise<T> {
+        // A request for a newer revision cannot join a render of older stats.
+        const inFlightKey = JSON.stringify([key, revision]);
+        const running = this.inFlight.get(inFlightKey);
         if (running) return running as Promise<T>;
 
         const job = (async () => {
             const value = await loader();
-            const envelope: Envelope<T> = { value, storedAt: this.now() };
+            const envelope: Envelope<T> = { value, storedAt: this.now(), revision };
             try {
                 await this.redis.set(
                     key,
@@ -72,9 +86,9 @@ export class SwrCache {
                 this.onError(`cache write failed for ${key}`, error);
             }
             return value;
-        })().finally(() => this.inFlight.delete(key));
+        })().finally(() => this.inFlight.delete(inFlightKey));
 
-        this.inFlight.set(key, job);
+        this.inFlight.set(inFlightKey, job);
         return job;
     }
 }

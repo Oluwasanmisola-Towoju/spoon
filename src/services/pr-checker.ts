@@ -3,13 +3,13 @@
 // checks": Spoon still stores webhooks, it just doesn't comment on anything.
 
 import { createInstallationClients, createPrCommentApi, readPrivateKey } from "./github-app.js";
-import { runPullRequestChecks } from "./pr-checks.js";
+import { runPullRequestChecks, type WarningResult } from "./pr-checks.js";
+import type { Queryable } from "./store.js";
 
-// What the worker holds on to: give it a raw webhook payload, get back a
-// short outcome string such as "checks done: posted default-branch warning".
-export type PullRequestChecker = (payload: unknown) => Promise<string>;
+// The worker records the warning outcome independently of stats ingestion.
+export type PullRequestChecker = (payload: unknown) => Promise<WarningResult>;
 
-export function createPullRequestChecker(config: {
+export function createPullRequestChecker(db: Queryable, config: {
   appId: string | undefined;
   privateKeyPath: string | undefined;
 }): PullRequestChecker | null {
@@ -24,5 +24,5 @@ export function createPullRequestChecker(config: {
   // One client per installation (their tokens are cached inside), adapted to
   // the small interface the rules use.
   return (payload) =>
-    runPullRequestChecks((installationId) => createPrCommentApi(clientFor(installationId)), payload);
+    runPullRequestChecks(db, (installationId) => createPrCommentApi(clientFor(installationId)), payload);
 }

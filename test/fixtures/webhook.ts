@@ -40,6 +40,9 @@ export function pullRequestEvent(opts: {
   closed?: boolean;
   updatedAt?: string;
   fromFork?: boolean; // false = branch inside the same repo
+  installationId?: number;
+  headRef?: string;
+  defaultBranch?: string;
   deletedFork?: boolean;
   authorId?: number;
   authorLogin?: string;
@@ -49,6 +52,7 @@ export function pullRequestEvent(opts: {
   const closed = opts.closed ?? opts.merged ?? false;
   return {
     action: opts.action ?? "opened",
+    installation: opts.installationId === undefined ? undefined : { id: opts.installationId },
     pull_request: {
       id: opts.prId ?? 7_300_001,
       number: opts.number ?? 1,
@@ -58,8 +62,11 @@ export function pullRequestEvent(opts: {
       created_at: "2026-04-01T00:00:00Z",
       updated_at: opts.updatedAt ?? "2026-04-01T00:00:00Z",
       user: opts.deletedAuthor ? null : user(opts.authorId ?? 7_100_001, opts.authorLogin ?? "new-forker"),
-      head: { repo: opts.deletedFork ? null : { id: opts.fromFork === false ? repo.id : 7_999_999 } },
-      base: { repo: { id: repo.id } },
+      head: {
+        ref: opts.headRef ?? "main",
+        repo: opts.deletedFork ? null : { id: opts.fromFork === false ? repo.id : 7_999_999, default_branch: opts.defaultBranch ?? "main" },
+      },
+      base: { repo: repository(repo) },
     },
     repository: repository(repo),
   };

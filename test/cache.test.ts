@@ -84,6 +84,17 @@ describe("SwrCache", () => {
 
     expect(await cache.get("k", async () => "computed")).toBe("computed");
   });
+
+  it("preserves the last good card when refreshing a committed revision fails", async () => {
+    const { redis } = fakeRedis();
+    const cache = new SwrCache(redis, { freshSeconds: 1800, keepSeconds: 86400 });
+    await cache.get("card", async () => "good SVG", "1");
+
+    // The failed render must leave the old value available and permit the next request to retry.
+    await expect(cache.get("card", async () => { throw new Error("render failed"); }, "2"))
+      .resolves.toBe("good SVG");
+    await expect(cache.get("card", async () => "updated SVG", "2")).resolves.toBe("updated SVG");
+  });
 });
 
 describe("AvatarService", () => {

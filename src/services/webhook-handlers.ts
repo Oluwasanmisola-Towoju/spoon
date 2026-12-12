@@ -1,7 +1,7 @@
 import type pg from "pg";
 import { z } from "zod";
 import type { WebhookJob } from "../types/webhook.js";
-import { upsertForker, upsertRepository } from "./store.js";
+import { disableWidget, upsertForker, upsertRepository } from "./store.js";
 
 // a payload that can never succeed, however many times we retry (wrong shape,
 // missing fields). The worker turns this into "fail permanently, don't retry".
@@ -26,6 +26,11 @@ const repositorySchema = z.object({
   name: z.string(),
   owner: z.object({ login: z.string() }),
   forks_count: z.number().int().nullish(),
+});
+
+// Visibility changes arrive as repository events and can also be observed on other deliveries.
+const privateRepositorySchema = z.object({
+  repository: z.object({ id: z.number().int(), private: z.literal(true) }),
 });
 
 const forkEventSchema = z.object({
@@ -111,11 +116,11 @@ async function handlePullRequest(db: pg.Pool, payload: unknown): Promise<string>
   const client = await db.connect();
   try {
     await client.query("BEGIN");
+    // A delayed PR snapshot must not replace the total obtained from a fork event or sync.
     const repositoryId = await upsertRepository(client, {
       id: event.repository.id,
       owner: event.repository.owner.login,
       name: event.repository.name,
-      forksCount: event.repository.forks_count,
     });
     const forkerId = await upsertForker(client, {
       id: pr.user.id,
@@ -163,6 +168,9 @@ async function handlePullRequest(db: pg.Pool, payload: unknown): Promise<string>
 // the entry point the worker calls for every job: route by event type, run the
 // handler, then record the outcome in webhook_deliveries.
 export async function processWebhook(db: pg.Pool, job: WebhookJob): Promise<string> {
+  const visibility = privateRepositorySchema.safeParse(job.payload);
+  if (visibility.success) await disableWidget(db, visibility.data.repository.id);
+
   let outcome: string;
   switch (job.event) {
     case "fork":
@@ -173,7 +181,7 @@ export async function processWebhook(db: pg.Pool, job: WebhookJob): Promise<stri
       break;
     default:
       // we may subscribe to more events later; unknown ones are not errors.
-      outcome = `ignored: event "${job.event}" is not handled`;
+      outcome = visibility.success ? "disabled private widget" : `ignored: event "${job.event}" is not handled`;
   }
 
   await db.query(

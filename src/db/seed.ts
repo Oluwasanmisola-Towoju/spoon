@@ -8,11 +8,13 @@ export async function seed(pool: pg.Pool): Promise<void> {
     );
 
     const repo = await pool.query<{ id: string }>(
-        `INSERT INTO repositories (github_id, owner, name)
-        VALUES (1000, 'octocat', 'hello-world')
+        `INSERT INTO repositories (github_id, owner, name, widget_enabled)
+        VALUES (1000, 'octocat', 'hello-world', TRUE)
         ON CONFLICT (github_id) DO UPDATE SET
             owner = EXCLUDED.owner,
             name = EXCLUDED.name,
+            widget_enabled = EXCLUDED.widget_enabled,
+            widget_revision = repositories.widget_revision + 1,
             updated_at = now()
         RETURNING id `
     );

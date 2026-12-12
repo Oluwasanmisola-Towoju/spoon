@@ -1,6 +1,8 @@
 import pg from "pg";
 import { beforeAll, afterAll, afterEach, describe, it, expect } from "vitest";
 import { env } from "../src/config/env.js";
+import { buildApp } from "../src/app.js";
+import { RepoNotFoundError } from "../src/services/github.js";
 import { migrate } from "../src/db/migrate.js";
 import { syncRepository } from "../src/services/sync.js";
 import { getWidgetData } from "../src/services/widget-data.js";
@@ -49,7 +51,7 @@ function fakeClient(opts: {
   prs: GitHubPullRequest[];
   forksComplete?: boolean;
 }): GitHubClient {
-  const repo: GitHubRepo = { id: REPO_ID, owner: OWNER, name: "demo", forksCount: opts.forks.length, ...opts.repo };
+  const repo: GitHubRepo = { id: REPO_ID, owner: OWNER, name: "demo", forksCount: opts.forks.length, private: false, ...opts.repo };
   return {
     getRepo: async () => repo,
     listForks: async (): Promise<Fetched<GitHubFork>> => ({
@@ -71,6 +73,28 @@ const count = async (table: string) =>
   );
 
 describe("syncRepository", () => {
+  it("serves a public backfill at the embed URL and hides it if GitHub reports the repo is private", async () => {
+    // A private result must stop the backfill before any fork or PR requests.
+    const publicRepo = fakeClient({ forks: [fork(1)], prs: [pullRequest(1, 1, "merged")] });
+    const privateRepo: GitHubClient = {
+      getRepo: async () => ({ ...await publicRepo.getRepo(OWNER, "demo"), private: true }),
+      listForks: async () => { throw new Error("private fork list requested"); },
+      listForkPullRequests: async () => { throw new Error("private PR list requested"); },
+    };
+    const app = await buildApp();
+    const url = `/widget/${OWNER}/demo.svg`;
+    try {
+      await syncRepository(pool, publicRepo, OWNER, "demo");
+      const card = await app.inject(url);
+      expect(card.statusCode).toBe(200);
+      expect(card.body).toContain("forker1");
+      await expect(syncRepository(pool, privateRepo, OWNER, "demo")).rejects.toBeInstanceOf(RepoNotFoundError);
+      expect((await app.inject(url)).statusCode).toBe(404);
+    } finally {
+      await app.close();
+    }
+  });
+
   it("stores forks, people and PRs, and the widget reads them", async () => {
     const client = fakeClient({
       repo: { forksCount: 250 }, // GitHub says 250 even though we only hold 3

@@ -1,4 +1,4 @@
-import { UnrecoverableError, Worker } from "bullmq"
+import { DelayedError, UnrecoverableError, Worker } from "bullmq"
 import type pg from "pg";
 import { createRedisConnection } from "../queue/connections.js";
 import { WEBHOOK_QUEUE_NAME } from "../queue/webhook-queue.js";
@@ -12,40 +12,39 @@ interface WorkerOptions {
     checker?: PullRequestChecker | null;
 }
 
+// A terminal advisory failure already has a dedicated outcome, separate from stats errors.
+class PermanentWarningError extends UnrecoverableError {}
+
 export function createWebhookWorker(db: pg.Pool, redisUrl: string, options: WorkerOptions = {}) {
     const connection = createRedisConnection(redisUrl);
 
     const worker = new Worker<WebhookJob>(
         options.queueName ?? WEBHOOK_QUEUE_NAME,
-        async (job) => {
+        async (job, token) => {
             try {
-                // Step 1: store the event, exactly as before. If this throws,
-                // nothing below runs and the job is retried as usual.
-                const outcome = await processWebhook(db, job.data);
+                // Retry the warning without replaying committed stats from an older delivery.
+                const stored = await db.query<{ outcome: string }>(
+                    "SELECT outcome FROM webhook_deliveries WHERE delivery_id = $1 AND processed_at IS NOT NULL",
+                    [job.data.deliveryId]
+                );
+                const outcome = stored.rows[0]?.outcome ?? await processWebhook(db, job.data);
 
-                // Step 2: the data is now safely in Postgres, so run the rules.
-                // Only pull request events are judged, and only when the App is configured.
-                if (options.checker && job.data.event === "pull_request") {
-                    let checkOutcome: string;
-                    try {
-                        checkOutcome = await options.checker(job.data.payload);
-                    } catch (error) {
-                        // Rethrown with a clear prefix so the "error" column in
-                        // webhook_deliveries says exactly which step failed. The
-                        // job is retried; that is safe because storing is an upsert
-                        // and the GitHub comment carries a marker, so repeating
-                        // either step can never duplicate anything.
-                        const message = error instanceof Error ? error.message : String(error);
-                        throw new Error(`pull request checks failed: ${message}`);
-                    }
-
-                    // Append what the checks did to the delivery's recorded outcome,
-                    // e.g. "stored pull request | checks done: posted default-branch warning".
+                // The data is safely in Postgres. Record the advisory result separately.
+                if (job.data.event === "pull_request") {
+                    const result = await options.checker?.(job.data.payload)
+                        ?? { status: "skipped", detail: "GitHub App not configured" };
                     await db.query(
-                        `UPDATE webhook_deliveries SET outcome = outcome || ' | ' || $2 WHERE delivery_id = $1`,
-                        [job.data.deliveryId, checkOutcome]
+                        `UPDATE webhook_deliveries SET warning_outcome = $2, warning_detail = $3
+                         WHERE delivery_id = $1 AND warning_outcome IS DISTINCT FROM 'posted'`,
+                        [job.data.deliveryId, result.status, result.detail]
                     );
-                    return `${outcome} | ${checkOutcome}`;
+                    if (result.status === "failed") throw new PermanentWarningError(result.detail);
+                    // Count starts because moving a job to delayed does not increment attemptsMade.
+                    if (result.retry && job.attemptsStarted < (job.opts.attempts ?? 1)) {
+                        const backoff = 2000 * 2 ** (job.attemptsStarted - 1);
+                        await job.moveToDelayed(Math.max(Date.now() + backoff, result.retryAt ?? 0), token);
+                        throw new DelayedError();
+                    }
                 }
 
                 return outcome;
@@ -59,6 +58,7 @@ export function createWebhookWorker(db: pg.Pool, redisUrl: string, options: Work
     );
 
     worker.on("failed", (job, error) => {
+        if (error instanceof PermanentWarningError) return;
         console.error(`[worker] job ${job?.id} failed: ${error.message}`);
         if (job?.data.deliveryId) {
             db.query("UPDATE webhook_deliveries SET error = $2 WHERE delivery_id = $1", [

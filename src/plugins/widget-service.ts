@@ -6,7 +6,7 @@ import { SwrCache } from "../services/cache.js";
 import { AvatarService } from "../services/avatars.js";
 
 export interface WidgetServices {
-    cache: { get<T>(key: string, loader: () => Promise<T>): Promise<T> };
+    cache: { get<T>(key: string, loader: () => Promise<T>, revision?: string): Promise<T> };
     avatars: { getMany(logins: string[]): Promise<Map<string, string>> }; 
 }
 

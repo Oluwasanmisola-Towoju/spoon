@@ -1,6 +1,7 @@
 import type pg from "pg";
 import type { GitHubClient, GitHubUser } from "../types/github.js";
-import { upsertRepository } from "./store.js";
+import { disableWidget, upsertRepository } from "./store.js";
+import { RepoNotFoundError } from "./github.js";
 
 export interface SyncSummary {
     repository: string;
@@ -21,6 +22,11 @@ export async function syncRepository(
 ): Promise<SyncSummary> {
     // reach GH fist before touching the database
     const repoInfo = await github.getRepo(owner, repo);
+    // Disable a previously public card before requesting any repository history.
+    if (repoInfo.private !== false) {
+        await disableWidget(db, repoInfo.id);
+        throw new RepoNotFoundError(owner, repo);
+    }
 
     // the fork list and PR list don't depend on each other, so we can fetch them in parallel
     const [forks, prs] = await Promise.all([
@@ -46,7 +52,10 @@ export async function syncRepository(
         const repositoryId = await upsertRepository(client, repoInfo);
 
         // only a full sync marks the repo as freshly synced, webhook events only know aboout 1 fork or 1 PR
-        await client.query("UPDATE repositories SET last_synced_at = now() WHERE id = $1", [repositoryId]);
+        await client.query(
+            "UPDATE repositories SET last_synced_at = now(), widget_enabled = TRUE WHERE id = $1",
+            [repositoryId]
+        );
 
         // upsert all people in 1 statement with unnest()
         const list = [...people.values()];
