@@ -1,7 +1,6 @@
 import type { FastifyPluginAsync } from "fastify";
 import { z } from "zod";
-import { findWidgetRepository, loadWidgetData } from "../services/widget-data.js";
-import { renderWidget } from "../services/svg-renderer.js";
+import { getPublicWidgetSvg } from "../services/widget-data.js";
 
 // follow GH repo and username patterns
 const OWNER_PATTERN = /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})$/;
@@ -37,19 +36,7 @@ const widgetRoutes: FastifyPluginAsync = async (app) => {
             }
 
             const { owner, repo } = params.data;
-            const found = await findWidgetRepository(app.db, owner, repo);
-            if (!found?.widget_enabled) {
-                return reply.status(404).send({ error: "Repository not tracked by Spoon" });
-            }
-            // An owner/name can be reused by a new repository. Keep caches isolated by internal ID.
-            const key = `widget:${found.id}:${query.data.theme}`;
-
-            const svg = await app.widgetServices.cache.get(key, async () => {
-                // The full stats and avatars are only needed when rendering.
-                const data = await loadWidgetData(app.db, found);
-                const avatars = await app.widgetServices.avatars.getMany(data.topForkers.map((f) => f.login));
-                return renderWidget(data, query.data.theme, avatars);
-            }, found.widget_revision);
+            const svg = await getPublicWidgetSvg(app.db, app.widgetServices, owner, repo, query.data.theme);
 
             return reply
                 .type("image/svg+xml; charset=utf-8") // makes GH & browsers treat it as an image

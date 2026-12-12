@@ -53,6 +53,32 @@ describe("fork events", () => {
     const { rows } = await pool.query("SELECT count(*) AS n FROM forks WHERE github_id = 7200001");
     expect(Number(rows[0].n)).toBe(1);
   });
+
+  it("rolls back fork stats when it cannot mark that delivery as processed", async () => {
+    const deliveryId = "handler-test-atomic";
+    await pool.query("INSERT INTO webhook_deliveries (delivery_id, event) VALUES ($1, 'fork')", [deliveryId]);
+    // Fail only this delivery's completion write, after the handler has attempted its stats updates.
+    await pool.query(`ALTER TABLE webhook_deliveries ADD CONSTRAINT test_atomic_delivery
+      CHECK (delivery_id <> 'handler-test-atomic' OR processed_at IS NULL)`);
+    try {
+      await expect(processWebhook(pool, { deliveryId, event: "fork", payload: forkEvent() })).rejects.toThrow("test_atomic_delivery");
+      expect(await getWidgetData(pool, DEMO_REPO.owner, DEMO_REPO.name)).toBeNull();
+    } finally {
+      await pool.query("ALTER TABLE webhook_deliveries DROP CONSTRAINT test_atomic_delivery");
+    }
+  });
+
+  it("stores a late fork without restoring its older repository total", async () => {
+    // Both forks are real. The older payload includes a snapshot from before the newer fork.
+    await run("fork", forkEvent({ repo: { ...DEMO_REPO, forksCount: 14 }, createdAt: "2026-04-02T00:00:00Z" }));
+    await run("fork", forkEvent({
+      repo: { ...DEMO_REPO, forksCount: 13 }, forkId: 7200002, forkerId: 7100002, forkerLogin: "earlier-forker",
+      createdAt: "2026-04-01T00:00:00Z",
+    }));
+    const widget = await getWidgetData(pool, DEMO_REPO.owner, DEMO_REPO.name);
+    expect(widget?.forkCount).toBe(14);
+    expect(widget?.topForkers.map((forker) => forker.login)).toEqual(["earlier-forker", "new-forker"]);
+  });
 });
 
 describe("pull_request events", () => {

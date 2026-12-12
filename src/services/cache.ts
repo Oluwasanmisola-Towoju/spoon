@@ -15,6 +15,22 @@ interface Envelope<T> {
     revision?: string;
 }
 
+// Compare decimal revision strings without converting a PostgreSQL bigint to a Lua number.
+// The read and write are atomic so a slow render on another process cannot replace a newer SVG.
+const SET_WIDGET_REVISION = `
+    local stored = redis.call('GET', KEYS[1])
+    if stored then
+        local ok, entry = pcall(cjson.decode, stored)
+        if ok and type(entry) == 'table' and type(entry.revision) == 'string' then
+            local previous, incoming = entry.revision, ARGV[3]
+            if #previous > #incoming or (#previous == #incoming and previous > incoming) then
+                return 0
+            end
+        end
+    end
+    return redis.call('SET', KEYS[1], ARGV[1], 'EX', ARGV[2])
+`;
+
 export class SwrCache {
     private readonly inFlight = new Map<string, Promise<unknown>>();
     private readonly now: () => number;
@@ -75,12 +91,13 @@ export class SwrCache {
             const value = await loader();
             const envelope: Envelope<T> = { value, storedAt: this.now(), revision };
             try {
-                await this.redis.set(
-                    key,
-                    JSON.stringify(envelope),
-                    "EX",
-                    this.options.keepSeconds
-                );
+                const serialized = JSON.stringify(envelope);
+                // Avatars have no stats revision and keep their regular Redis expiry behavior.
+                if (revision === undefined) {
+                    await this.redis.set(key, serialized, "EX", this.options.keepSeconds);
+                } else {
+                    await this.redis.eval(SET_WIDGET_REVISION, 1, key, serialized, this.options.keepSeconds, revision);
+                }
             }
             catch (error) {
                 this.onError(`cache write failed for ${key}`, error);

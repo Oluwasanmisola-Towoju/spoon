@@ -155,13 +155,16 @@ If you plan to update the pull request, check that the source repository and bra
   }
 
   // A late open snapshot cannot trigger an advisory after a newer close or merge was stored.
-  const closed = await db.query(
-    `SELECT 1 FROM pull_requests WHERE github_id = $1 AND state IN ('closed', 'merged') AND source_updated_at >= $2`,
-    [prId, updatedAt],
-  );
-  if (closed.rowCount) return { status: "skipped", detail: "newer closed pull request state" };
+  const stillOpen = async () => {
+    const closed = await db.query(
+      `SELECT 1 FROM pull_requests WHERE github_id = $1 AND state IN ('closed', 'merged') AND source_updated_at >= $2`,
+      [prId, updatedAt],
+    );
+    return closed.rowCount === 0;
+  };
+  if (!await stillOpen()) return { status: "skipped", detail: "newer closed pull request state" };
 
-  return sendWarning(db, () => apiFor(installationId), facts, warning);
+  return sendWarning(db, () => apiFor(installationId), facts, warning, stillOpen);
 }
 
 // Check GitHub for pre-existing comments, then commit a database claim before any write.
@@ -170,6 +173,7 @@ async function sendWarning(
   apiFor: () => PrCommentApi,
   facts: PullRequestFacts,
   warning: { name: string; marker: string; body: string },
+  stillOpen: () => Promise<boolean>,
 ): Promise<WarningResult> {
   const { marker, body } = warning;
   const key = [facts.baseRepoId, facts.number, marker];
@@ -219,6 +223,9 @@ async function sendWarning(
       ? { status: "posted", detail: "confirmed warning on GitHub" }
       : { status: "skipped", detail: "warning already posted" };
   }
+
+  // Another worker may have stored a merge while the GitHub lookup was pending.
+  if (!await stillOpen()) return { status: "skipped", detail: "newer closed pull request state" };
 
   // Only a fresh claim or a definitively rejected, cooled-down request can proceed.
   const claim = await db.query(

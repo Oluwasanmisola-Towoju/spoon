@@ -2,7 +2,7 @@
 // function. Returns null when the App isn't configured, which means "skip
 // checks": Spoon still stores webhooks, it just doesn't comment on anything.
 
-import { createInstallationClients, createPrCommentApi, readPrivateKey } from "./github-app.js";
+import { createInstallationCommentApis, readPrivateKey } from "./github-app.js";
 import { runPullRequestChecks, type WarningResult } from "./pr-checks.js";
 import type { Queryable } from "./store.js";
 
@@ -19,10 +19,9 @@ export function createPullRequestChecker(db: Queryable, config: {
   // Read the key once, now. A wrong path fails at startup with a clear
   // message, instead of surprising us on the first pull request.
   const privateKey = readPrivateKey(config.privateKeyPath);
-  const clientFor = createInstallationClients(Number(config.appId), privateKey);
+  const apiFor = createInstallationCommentApis(Number(config.appId), privateKey);
 
   // One client per installation (their tokens are cached inside), adapted to
   // the small interface the rules use.
-  return (payload) =>
-    runPullRequestChecks(db, (installationId) => createPrCommentApi(clientFor(installationId)), payload);
+  return (payload) => runPullRequestChecks(db, apiFor, payload);
 }

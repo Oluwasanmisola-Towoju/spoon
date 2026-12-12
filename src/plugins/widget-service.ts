@@ -4,11 +4,9 @@ import { Redis } from "ioredis";
 import { env } from "../config/env.js";
 import { SwrCache } from "../services/cache.js";
 import { AvatarService } from "../services/avatars.js";
+import type { WidgetServices } from "../types/widget.js";
 
-export interface WidgetServices {
-    cache: { get<T>(key: string, loader: () => Promise<T>, revision?: string): Promise<T> };
-    avatars: { getMany(logins: string[]): Promise<Map<string, string>> }; 
-}
+export type { WidgetServices } from "../types/widget.js";
 
 declare module "fastify" {
     interface FastifyInstance {

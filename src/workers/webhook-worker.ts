@@ -1,4 +1,4 @@
-import { DelayedError, UnrecoverableError, Worker } from "bullmq"
+import { Backoffs, DelayedError, UnrecoverableError, Worker } from "bullmq"
 import type pg from "pg";
 import { createRedisConnection } from "../queue/connections.js";
 import { WEBHOOK_QUEUE_NAME } from "../queue/webhook-queue.js";
@@ -22,27 +22,28 @@ export function createWebhookWorker(db: pg.Pool, redisUrl: string, options: Work
         options.queueName ?? WEBHOOK_QUEUE_NAME,
         async (job, token) => {
             try {
-                // Retry the warning without replaying committed stats from an older delivery.
-                const stored = await db.query<{ outcome: string }>(
-                    "SELECT outcome FROM webhook_deliveries WHERE delivery_id = $1 AND processed_at IS NOT NULL",
-                    [job.data.deliveryId]
-                );
-                const outcome = stored.rows[0]?.outcome ?? await processWebhook(db, job.data);
+                // Ingestion commits once per delivery, even when the advisory is retried.
+                const outcome = await processWebhook(db, job.data);
 
                 // The data is safely in Postgres. Record the advisory result separately.
                 if (job.data.event === "pull_request") {
                     const result = await options.checker?.(job.data.payload)
                         ?? { status: "skipped", detail: "GitHub App not configured" };
+                    // Count starts because moving a job to delayed does not increment attemptsMade.
+                    const exhausted = result.retry && job.attemptsStarted >= (job.opts.attempts ?? 1);
+                    const status = exhausted && result.status === "deferred" ? "failed" : result.status;
+                    const detail = exhausted ? `${result.detail} (retry budget exhausted)` : result.detail;
                     await db.query(
                         `UPDATE webhook_deliveries SET warning_outcome = $2, warning_detail = $3
                          WHERE delivery_id = $1 AND warning_outcome IS DISTINCT FROM 'posted'`,
-                        [job.data.deliveryId, result.status, result.detail]
+                        [job.data.deliveryId, status, detail]
                     );
-                    if (result.status === "failed") throw new PermanentWarningError(result.detail);
-                    // Count starts because moving a job to delayed does not increment attemptsMade.
-                    if (result.retry && job.attemptsStarted < (job.opts.attempts ?? 1)) {
-                        const backoff = 2000 * 2 ** (job.attemptsStarted - 1);
-                        await job.moveToDelayed(Math.max(Date.now() + backoff, result.retryAt ?? 0), token);
+                    if (status === "failed" || exhausted) throw new PermanentWarningError(detail);
+                    if (result.retry) {
+                        // Reuse the queue's configured policy while honoring GitHub's absolute deadline.
+                        const policy = Backoffs.normalize(job.opts.backoff ?? 0);
+                        const backoff = policy ? await Backoffs.calculate(policy, job.attemptsStarted, new Error(detail), job) : 0;
+                        await job.moveToDelayed(Math.max(Date.now() + (backoff ?? 0), result.retryAt ?? 0), token);
                         throw new DelayedError();
                     }
                 }

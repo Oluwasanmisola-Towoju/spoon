@@ -1,6 +1,8 @@
 // test/cache.test.ts
 import { describe, expect, it } from "vitest";
-import type { Redis } from "ioredis";
+import { randomUUID } from "node:crypto";
+import { Redis } from "ioredis";
+import { env } from "../src/config/env.js";
 import { SwrCache } from "../src/services/cache.js";
 import { AvatarService } from "../src/services/avatars.js";
 
@@ -11,6 +13,10 @@ function fakeRedis() {
   const redis = {
     get: async (key: string) => store.get(key) ?? null,
     set: async (key: string, value: string) => {
+      store.set(key, value);
+      return "OK";
+    },
+    eval: async (_script: string, _count: number, key: string, value: string) => {
       store.set(key, value);
       return "OK";
     },
@@ -94,6 +100,39 @@ describe("SwrCache", () => {
     await expect(cache.get("card", async () => { throw new Error("render failed"); }, "2"))
       .resolves.toBe("good SVG");
     await expect(cache.get("card", async () => "updated SVG", "2")).resolves.toBe("updated SVG");
+  });
+
+  it("keeps the latest good SVG when a slower old revision finishes afterward", async () => {
+    // Use independent cache instances and real Redis to reproduce two web processes rendering concurrently.
+    const redis = new Redis(env.REDIS_URL);
+    const secondRedis = new Redis(env.REDIS_URL);
+    const options = { freshSeconds: 1800, keepSeconds: 86400 };
+    const first = new SwrCache(redis, options);
+    const second = new SwrCache(secondRedis, options);
+    const key = `widget-test:${randomUUID()}`;
+    let release!: () => void;
+    let start!: () => void;
+    const started = new Promise<void>((resolve) => { start = resolve; });
+    const held = new Promise<void>((resolve) => { release = resolve; });
+    const earlier = first.get(key, async () => {
+      start();
+      await held;
+      return "earlier SVG";
+    }, "1");
+    try {
+      await started;
+      expect(await second.get(key, async () => "latest good SVG", "2")).toBe("latest good SVG");
+      release();
+      await earlier;
+      await expect(second.get(key, async () => { throw new Error("render failed"); }, "3"))
+        .resolves.toBe("latest good SVG");
+    } finally {
+      release();
+      await earlier;
+      await redis.del(key);
+      redis.disconnect();
+      secondRedis.disconnect();
+    }
   });
 });
 

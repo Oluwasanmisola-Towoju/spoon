@@ -9,8 +9,7 @@ export function readPrivateKey(path: string): string {
     }
     catch {
         throw new Error(
-            `Could not read the Github App private key at "${path}". ` +
-            `Check GITHUB_APP_PRIVATE_KEY_PATH in your .env. `
+            "Could not read the GitHub App private key. Check GITHUB_APP_PRIVATE_KEY_PATH."
         );
     }
 }
@@ -22,19 +21,19 @@ export function createAppOctokit(appId: number, privateKey: string): Octokit {
     });
 }
 
-export function createInstallationClients(
+export function createInstallationCommentApis(
     appId: number,
     privateKey: string
-): (installationId: number) => Octokit {
-    // Reuse the authenticated client for subsequent jobs for the same installation.
-    const clients = new Map<number, Octokit>();
+): (installationId: number) => PrCommentApi {
+    // Reuse installation authentication while keeping Octokit behind the comment API.
+    const clients = new Map<number, PrCommentApi>();
     return (installationId) => {
         let client = clients.get(installationId);
         if (!client) {
-            client = new Octokit({
+            client = createPrCommentApi(new Octokit({
                 authStrategy: createAppAuth,
                 auth: { appId, privateKey, installationId }
-            });
+            }));
             clients.set(installationId, client);
         }
         return client;
@@ -88,6 +87,7 @@ function throwCommentError(error: unknown): never {
         throw new CommentRateLimitError(retryAt > now ? retryAt : now + 60_000);
     }
     const status = failure?.status;
+    // Timeouts and retryable conflicts are ambiguous. Other client failures rejected the write.
     if (status && status >= 400 && status < 500 && ![408, 409, 425].includes(status)) {
         throw new CommentRejectedError(status);
     }

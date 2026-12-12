@@ -106,4 +106,19 @@ describe("GET /widget/:owner/:repo", () => {
     ]);
     await app.close();
   });
+
+  it("leaves the demo widget unpublished when seeding its history fails", async () => {
+    // Force the first demo fork insert to fail after the repository write.
+    await pool.query("DELETE FROM repositories WHERE github_id = $1", [1000]);
+    await pool.query("ALTER TABLE forks ADD CONSTRAINT test_demo_seed CHECK (github_id <> 2001)");
+    const app = await buildApp();
+    try {
+      await expect(seed(pool)).rejects.toThrow("test_demo_seed");
+      expect((await app.inject("/widget/octocat/hello-world.svg")).statusCode).toBe(404);
+    } finally {
+      await app.close();
+      await pool.query("ALTER TABLE forks DROP CONSTRAINT test_demo_seed");
+      await seed(pool);
+    }
+  });
 });

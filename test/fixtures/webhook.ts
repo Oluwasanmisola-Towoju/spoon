@@ -20,12 +20,12 @@ const repository = (repo: RepoFixture) => ({
   forks_count: repo.forksCount,
 });
 
-export function forkEvent(opts: { repo?: RepoFixture; forkId?: number; forkerId?: number; forkerLogin?: string } = {}) {
+export function forkEvent(opts: { repo?: RepoFixture; forkId?: number; forkerId?: number; forkerLogin?: string; createdAt?: string } = {}) {
   const repo = opts.repo ?? DEMO_REPO;
   const forkerId = opts.forkerId ?? 7_100_001;
   return {
     action: "created",
-    forkee: { id: opts.forkId ?? 7_200_001, owner: user(forkerId, opts.forkerLogin ?? "new-forker") },
+    forkee: { id: opts.forkId ?? 7_200_001, owner: user(forkerId, opts.forkerLogin ?? "new-forker"), created_at: opts.createdAt },
     repository: repository(repo),
   };
 }

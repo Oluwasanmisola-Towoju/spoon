@@ -20,7 +20,8 @@ export async function syncRepository(
     owner: string,
     repo: string
 ): Promise<SyncSummary> {
-    // reach GH fist before touching the database
+    // Keep a database-clock timestamp from before the visibility request so a later private observation wins.
+    const { rows: [start] } = await db.query<{ started_at: string }>("SELECT clock_timestamp()::text AS started_at");
     const repoInfo = await github.getRepo(owner, repo);
     // Disable a previously public card before requesting any repository history.
     if (repoInfo.private !== false) {
@@ -48,8 +49,20 @@ export async function syncRepository(
     try {
         await client.query("BEGIN");
 
+        // Lock the visibility record before publishing stats. A privacy event that arrives during
+        // pagination prevents publication, even when the repository had no previous widget.
+        await client.query(
+            "INSERT INTO repository_widget_visibility (repository_github_id) VALUES ($1) ON CONFLICT DO NOTHING",
+            [repoInfo.id]
+        );
+        const visibility = await client.query(
+            `SELECT 1 FROM repository_widget_visibility WHERE repository_github_id = $1
+             AND (private_observed_at IS NULL OR private_observed_at < $2) FOR UPDATE`, [repoInfo.id, start.started_at]
+        );
+        if (!visibility.rowCount) throw new RepoNotFoundError(owner, repo);
+
         // repo upsert lives in store.ts now, sice webhook handlers need the exact same logic
-        const repositoryId = await upsertRepository(client, repoInfo);
+        const repositoryId = await upsertRepository(client, { ...repoInfo, forksCountObservedAt: start.started_at });
 
         // only a full sync marks the repo as freshly synced, webhook events only know aboout 1 fork or 1 PR
         await client.query(

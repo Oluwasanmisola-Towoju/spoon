@@ -8,6 +8,7 @@ export interface RepoRecord {
     owner: string;
     name: string;
     forksCount?: number | null;
+    forksCountObservedAt?: string;
 }
 
 export interface UserRecord {
@@ -17,8 +18,29 @@ export interface UserRecord {
 }
 
 // A confirmed private repository loses public access regardless of cached cards.
-export async function disableWidget(db: Queryable, githubId: number): Promise<void> {
-    await db.query("UPDATE repositories SET widget_enabled = FALSE WHERE github_id = $1", [githubId]);
+export async function disableWidget(db: pg.Pool, githubId: number): Promise<void> {
+    const client = await db.connect();
+    try {
+        // Serialize privacy observations with backfills, then disable any card that already exists.
+        await client.query("BEGIN");
+        await recordPrivateRepository(client, githubId);
+        await client.query("COMMIT");
+    } catch (error) {
+        await client.query("ROLLBACK");
+        throw error;
+    } finally {
+        client.release();
+    }
+}
+
+// Record visibility and disable the widget in the caller's transaction.
+export async function recordPrivateRepository(client: pg.PoolClient, githubId: number): Promise<void> {
+    await client.query(
+        `INSERT INTO repository_widget_visibility (repository_github_id, private_observed_at)
+         VALUES ($1, clock_timestamp())
+         ON CONFLICT (repository_github_id) DO UPDATE SET private_observed_at = clock_timestamp()`, [githubId]
+    );
+    await client.query("UPDATE repositories SET widget_enabled = FALSE WHERE github_id = $1", [githubId]);
 }
 
 // insert or update a repo and return the internal id for it
@@ -31,20 +53,27 @@ export async function upsertRepository(db: Queryable, repo: RepoRecord): Promise
     [repo.owner, repo.name, repo.id]
     );
 
-    // COALESCE keeps the old forks_count when the caller doesn't know a new one,
-    // so an event that omits the number can't blank out a good value. Incrementing
-    // the revision in the same transaction publishes the new stats to both themes.
+    // Keep a newer total. Without timestamps to order two snapshots, preserve the higher count.
+    // Incrementing the revision in this transaction publishes the updated rows to both themes.
     const result = await db.query<{ id: string }>(
-    `INSERT INTO repositories (github_id, owner, name, forks_count)
-        VALUES ($1, $2, $3, $4)
+    `INSERT INTO repositories (github_id, owner, name, forks_count, forks_count_observed_at)
+        VALUES ($1, $2, $3, $4, $5)
         ON CONFLICT (github_id) DO UPDATE SET
         owner = EXCLUDED.owner,
         name = EXCLUDED.name,
-        forks_count = COALESCE(EXCLUDED.forks_count, repositories.forks_count),
+        forks_count = CASE
+            WHEN EXCLUDED.forks_count IS NULL
+                OR EXCLUDED.forks_count_observed_at < repositories.forks_count_observed_at THEN repositories.forks_count
+            WHEN EXCLUDED.forks_count_observed_at IS NULL
+                OR EXCLUDED.forks_count_observed_at = repositories.forks_count_observed_at
+                THEN GREATEST(EXCLUDED.forks_count, repositories.forks_count)
+            ELSE EXCLUDED.forks_count
+        END,
+        forks_count_observed_at = GREATEST(EXCLUDED.forks_count_observed_at, repositories.forks_count_observed_at),
         widget_revision = repositories.widget_revision + 1,
         updated_at = now()
         RETURNING id`,
-    [repo.id, repo.owner, repo.name, repo.forksCount ?? null]
+    [repo.id, repo.owner, repo.name, repo.forksCount ?? null, repo.forksCount == null ? null : repo.forksCountObservedAt ?? null]
     );
     return result.rows[0].id;
 }
