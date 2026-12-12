@@ -1,9 +1,6 @@
 import type { FastifyPluginAsync } from "fastify";
 import { z } from "zod";
-import { getWidgetData } from "../services/widget-data.js";
-import { renderWidget } from "../services/svg-renderer.js";
-
-class RepoNotTrackedError extends Error {}
+import { getPublicWidgetSvg } from "../services/widget-data.js";
 
 // follow GH repo and username patterns
 const OWNER_PATTERN = /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})$/;
@@ -39,27 +36,7 @@ const widgetRoutes: FastifyPluginAsync = async (app) => {
             }
 
             const { owner, repo } = params.data;
-            const key = `widget:${owner.toLowerCase()}/${repo.toLowerCase()}:${query.data.theme}`;
-
-            let svg: string;
-            try {
-                svg = await app.widgetServices.cache.get(key, async () => {
-                    // The slow path: runs on a miss, or in the background when stale.
-                    const data = await getWidgetData(app.db, owner, repo);
-                    if (!data) throw new RepoNotTrackedError();
-
-                    const avatars = await app.widgetServices.avatars.getMany(
-                        data.topForkers.map((f) => f.login),
-                    );
-                    return renderWidget(data, query.data.theme, avatars);
-                });
-            }
-            catch (error) {
-                if (error instanceof RepoNotTrackedError) {
-                    return reply.status(404).send({ error: "Repository not tracked by Spoon" });
-                }
-                throw error; // anything else is a real failure for the central error handler
-            }
+            const svg = await getPublicWidgetSvg(app.db, app.widgetServices, owner, repo, query.data.theme);
 
             return reply
                 .type("image/svg+xml; charset=utf-8") // makes GH & browsers treat it as an image

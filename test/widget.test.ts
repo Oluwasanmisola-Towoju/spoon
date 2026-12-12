@@ -72,6 +72,25 @@ describe("GET /widget/:owner/:repo", () => {
     await app.close();
   });
 
+  it("withholds a card if visibility is revoked during rendering", async () => {
+    const app = await buildApp({
+      widgetServices: {
+        cache: { get: async (_key, load) => {
+          const svg = await load();
+          await pool.query("UPDATE repositories SET widget_enabled = FALSE WHERE github_id = $1", [1000]);
+          return svg;
+        } },
+        avatars: { getMany: async () => new Map() },
+      },
+    });
+    try {
+      expect((await app.inject("/widget/octocat/hello-world.svg")).statusCode).toBe(404);
+    } finally {
+      await pool.query("UPDATE repositories SET widget_enabled = TRUE WHERE github_id = $1", [1000]);
+      await app.close();
+    }
+  });
+
   it("rejects invalid owner names", async () => {
     const app = await buildApp();
     const res = await app.inject({ method: "GET", url: "/widget/bad_owner!/repo" });
@@ -96,15 +115,29 @@ describe("GET /widget/:owner/:repo", () => {
       },
     });
 
-    const found = await app.inject({ method: "GET", url: "/widget/spoon-demo/hello-world.svg" });
+    const found = await app.inject({ method: "GET", url: "/widget/octocat/hello-world.svg" });
     const missing = await app.inject({ method: "GET", url: "/widget/nobody/nothing" });
 
     expect(found.statusCode).toBe(200);
     expect(missing.statusCode).toBe(404);
     expect(keys).toEqual([
-      "widget:spoon-demo/hello-world:dark",
-      "widget:nobody/nothing:dark",
+      expect.stringMatching(/^widget:\d+:dark$/),
     ]);
     await app.close();
+  });
+
+  it("leaves the demo widget unpublished when seeding its history fails", async () => {
+    // Force the first demo fork insert to fail after the repository write.
+    await pool.query("DELETE FROM repositories WHERE github_id = $1", [1000]);
+    await pool.query("ALTER TABLE forks ADD CONSTRAINT test_demo_seed CHECK (github_id <> 2001)");
+    const app = await buildApp();
+    try {
+      await expect(seed(pool)).rejects.toThrow("test_demo_seed");
+      expect((await app.inject("/widget/octocat/hello-world.svg")).statusCode).toBe(404);
+    } finally {
+      await app.close();
+      await pool.query("ALTER TABLE forks DROP CONSTRAINT test_demo_seed");
+      await seed(pool);
+    }
   });
 });

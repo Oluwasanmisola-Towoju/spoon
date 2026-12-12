@@ -15,7 +15,11 @@ function loadDotEnv(): Record<string, string> {
 
 export default defineConfig({
     test: {
-        env: { ...loadDotEnv(), LOG_LEVEL: "silent" }, // silence keeps test output readable
+        // Explicit test service settings take precedence over the developer's .env.
+        env: {
+            ...Object.fromEntries(Object.entries(loadDotEnv()).map(([key, value]) => [key, process.env[key] ?? value])),
+            LOG_LEVEL: "silent",
+        },
         fileParallelism: false // disable parallelism to avoid DB conflicts
     }
-}); 
+});

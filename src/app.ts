@@ -26,8 +26,9 @@ export async function buildApp(options: BuildOptions = {}): Promise<FastifyInsta
 
     // one central error handler so every failure returns the same JSON shape
   app.setErrorHandler((error: FastifyError, request, reply) => {
-    request.log.error(error);
     const statusCode = error.statusCode ?? 500;
+    // Dependency errors can contain connection details and query inputs.
+    request.log.error({ statusCode, route: request.routeOptions.url }, "request failed");
     reply.status(statusCode).send({
       error: statusCode >= 500 ? "Internal Server Error" : error.message,
     });

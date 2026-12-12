@@ -3,7 +3,7 @@ import { beforeAll, afterAll, afterEach, describe, it, expect } from "vitest";
 import { env } from "../src/config/env.js";
 import { migrate } from "../src/db/migrate.js";
 import { PermanentWebhookError, processWebhook } from "../src/services/webhook-handlers.js";
-import { getWidgetData } from "../src/services/widget-data.js";
+import { getWidgetData, getPublicWidgetSvg } from "../src/services/widget-data.js";
 import { DEMO_REPO, forkEvent, pullRequestEvent } from "./fixtures/webhook.js";
 
 const pool = new pg.Pool({ connectionString: env.DATABASE_URL });
@@ -13,7 +13,9 @@ beforeAll(async () => {
 });
 // Deleting the repo cascades to its forks and pull requests.
 afterEach(async () => {
+  await pool.query("DELETE FROM pr_advisory_observations WHERE github_id = 7300001");
   await pool.query("DELETE FROM repositories WHERE github_id = $1", [DEMO_REPO.id]);
+  await pool.query("DELETE FROM repository_widget_visibility WHERE repository_github_id = $1", [DEMO_REPO.id]);
   await pool.query("DELETE FROM webhook_deliveries WHERE delivery_id LIKE 'handler-test-%'");
 });
 afterAll(async () => {
@@ -33,6 +35,23 @@ const prState = async () =>
   (await pool.query("SELECT state, merged_at, title FROM pull_requests WHERE github_id = 7300001")).rows[0];
 
 describe("fork events", () => {
+  it("records a queued delivery even if the receiver did not retain its row", async () => {
+    const job = { deliveryId: "handler-test-no-row", event: "fork", payload: forkEvent() };
+    await processWebhook(pool, job);
+    await processWebhook(pool, job);
+    const { rows } = await pool.query("SELECT outcome FROM webhook_deliveries WHERE delivery_id = $1", [job.deliveryId]);
+    expect(rows).toEqual([{ outcome: "stored fork" }]);
+  });
+
+  it("revokes an existing widget even when private fork stats are incomplete", async () => {
+    await run("fork", forkEvent());
+    await pool.query("UPDATE repositories SET widget_enabled = TRUE WHERE github_id = $1", [DEMO_REPO.id]);
+    await run("fork", { repository: { id: DEMO_REPO.id, private: true } });
+    await expect(getPublicWidgetSvg(pool, {
+      cache: { get: (_key, load) => load() },
+      avatars: { getMany: async () => new Map() },
+    }, DEMO_REPO.owner, DEMO_REPO.name, "dark")).rejects.toMatchObject({ statusCode: 404 });
+  });
   it("stores the repo, the person and the fork, and the widget shows them", async () => {
     const { outcome, deliveryId } = await run("fork", forkEvent());
     expect(outcome).toBe("stored fork");
@@ -53,9 +72,57 @@ describe("fork events", () => {
     const { rows } = await pool.query("SELECT count(*) AS n FROM forks WHERE github_id = 7200001");
     expect(Number(rows[0].n)).toBe(1);
   });
+
+  it("rolls back fork stats when it cannot mark that delivery as processed", async () => {
+    const deliveryId = "handler-test-atomic";
+    await pool.query("INSERT INTO webhook_deliveries (delivery_id, event) VALUES ($1, 'fork')", [deliveryId]);
+    // Fail only this delivery's completion write, after the handler has attempted its stats updates.
+    await pool.query(`ALTER TABLE webhook_deliveries ADD CONSTRAINT test_atomic_delivery
+      CHECK (delivery_id <> 'handler-test-atomic' OR processed_at IS NULL)`);
+    try {
+      await expect(processWebhook(pool, { deliveryId, event: "fork", payload: forkEvent() })).rejects.toThrow("test_atomic_delivery");
+      expect(await getWidgetData(pool, DEMO_REPO.owner, DEMO_REPO.name)).toBeNull();
+    } finally {
+      await pool.query("ALTER TABLE webhook_deliveries DROP CONSTRAINT test_atomic_delivery");
+    }
+  });
+
+  it("orders integer Unix seconds alongside ISO fork timestamps", async () => {
+    const event = forkEvent();
+    await run("fork", { ...event, forkee: { ...event.forkee, created_at: 1767225600 } });
+    await run("fork", forkEvent({ createdAt: "2025-12-31T23:59:59Z", repo: { ...DEMO_REPO, forksCount: 5 } }));
+    expect((await getWidgetData(pool, DEMO_REPO.owner, DEMO_REPO.name))?.forkCount).toBe(12);
+  });
+
+  it("keeps the higher fork count within the same GitHub timestamp second", async () => {
+    await run("fork", forkEvent({ createdAt: "2026-04-01T00:00:00.832141Z" }));
+    await run("fork", forkEvent({ createdAt: "2026-04-01T00:00:00Z", repo: { ...DEMO_REPO, forksCount: 15 } }));
+    expect((await getWidgetData(pool, DEMO_REPO.owner, DEMO_REPO.name))?.forkCount).toBe(15);
+  });
+
+  it("stores a late fork without restoring its older repository total", async () => {
+    // Both forks are real. The older payload includes a snapshot from before the newer fork.
+    await run("fork", forkEvent({ repo: { ...DEMO_REPO, forksCount: 14 }, createdAt: "2026-04-02T00:00:00Z" }));
+    await run("fork", forkEvent({
+      repo: { ...DEMO_REPO, forksCount: 13 }, forkId: 7200002, forkerId: 7100002, forkerLogin: "earlier-forker",
+      createdAt: "2026-04-01T00:00:00Z",
+    }));
+    const widget = await getWidgetData(pool, DEMO_REPO.owner, DEMO_REPO.name);
+    expect(widget?.forkCount).toBe(14);
+    expect(widget?.topForkers.map((forker) => forker.login)).toEqual(["earlier-forker", "new-forker"]);
+  });
 });
 
 describe("pull_request events", () => {
+  it("credits the known author from a delayed opening after a deleted-author merge", async () => {
+    await run("fork", forkEvent());
+    await run("pull_request", pullRequestEvent({ action: "closed", merged: true, deletedAuthor: true }));
+    await run("pull_request", pullRequestEvent({ title: "older opening", updatedAt: "2026-03-01T00:00:00Z" }));
+    const widget = await getWidgetData(pool, DEMO_REPO.owner, DEMO_REPO.name);
+    expect(widget?.topForkers[0]).toEqual({ login: "new-forker", mergedPrCount: 1 });
+    expect(await prState()).toMatchObject({ state: "merged", title: "Add a feature" });
+  });
+
   it("tracks a PR from opened to merged", async () => {
     await run("fork", forkEvent());
     await run("pull_request", pullRequestEvent({ action: "opened" }));

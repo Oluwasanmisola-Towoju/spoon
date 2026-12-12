@@ -1,7 +1,7 @@
 import type pg from "pg";
 import { z } from "zod";
 import type { WebhookJob } from "../types/webhook.js";
-import { upsertForker, upsertRepository } from "./store.js";
+import { observePullRequests, recordPrivateRepository, upsertForker, upsertRepository } from "./store.js";
 
 // a payload that can never succeed, however many times we retry (wrong shape,
 // missing fields). The worker turns this into "fail permanently, don't retry".
@@ -28,8 +28,19 @@ const repositorySchema = z.object({
   forks_count: z.number().int().nullish(),
 });
 
+// Visibility changes arrive as repository events and can also be observed on other deliveries.
+export const privateRepositorySchema = z.object({
+  repository: z.object({ id: z.number().int(), private: z.literal(true), updated_at: z.iso.datetime({ offset: true }).optional().catch(undefined) }),
+});
+
+// GitHub repository timestamps can be ISO strings or whole Unix seconds.
+const githubTime = z.union([
+  z.iso.datetime({ offset: true }),
+  z.number().int().min(0).max(253402300799).transform(seconds => new Date(seconds * 1000).toISOString()),
+]);
+
 const forkEventSchema = z.object({
-  forkee: z.object({ id: z.number().int(), owner: userSchema }),
+  forkee: z.object({ id: z.number().int(), owner: userSchema, created_at: githubTime.optional() }),
   repository: repositorySchema,
 });
 
@@ -57,128 +68,150 @@ const TRACKED_PR_ACTIONS = new Set(["opened", "reopened", "closed", "edited"]);
 function parse<T>(schema: z.ZodType<T>, payload: unknown, event: string): T {
   const result = schema.safeParse(payload);
   if (!result.success) {
-    throw new PermanentWebhookError(`Malformed ${event} payload: ${result.error.message}`);
+    throw new PermanentWebhookError(`Malformed ${event} payload`);
   }
   return result.data;
 }
 
 // ---- Handlers: one per event type. Each returns a short outcome string ----
 
-async function handleFork(db: pg.Pool, payload: unknown): Promise<string> {
+async function handleFork(client: pg.PoolClient, payload: unknown): Promise<string> {
   const event = parse(forkEventSchema, payload, "fork");
-  const client = await db.connect();
-  try {
-    // one transaction: either the repo, person AND fork are saved, or nothing.
-    await client.query("BEGIN");
-    const repositoryId = await upsertRepository(client, {
-      id: event.repository.id,
-      owner: event.repository.owner.login,
-      name: event.repository.name,
-      forksCount: event.repository.forks_count,
-    });
-    const forkerId = await upsertForker(client, {
-      id: event.forkee.owner.id,
-      login: event.forkee.owner.login,
-      avatarUrl: event.forkee.owner.avatar_url,
-    });
-    await client.query(
-      `INSERT INTO forks (github_id, repository_id, forker_id) VALUES ($1, $2, $3)
-       ON CONFLICT (github_id) DO UPDATE SET repository_id = EXCLUDED.repository_id, forker_id = EXCLUDED.forker_id`,
-      [event.forkee.id, repositoryId, forkerId]
-    );
-    await client.query("COMMIT");
-  } catch (error) {
-    await client.query("ROLLBACK");
-    throw error;
-  } finally {
-    client.release();
-  }
+  const repositoryId = await upsertRepository(client, {
+    id: event.repository.id,
+    owner: event.repository.owner.login,
+    name: event.repository.name,
+    forksCount: event.repository.forks_count,
+    forksCountObservedAt: event.forkee.created_at,
+  });
+  const forkerId = await upsertForker(client, {
+    id: event.forkee.owner.id,
+    login: event.forkee.owner.login,
+    avatarUrl: event.forkee.owner.avatar_url,
+  });
+  await client.query(
+    `INSERT INTO forks (github_id, repository_id, forker_id, created_at) VALUES ($1, $2, $3, clock_timestamp())
+     ON CONFLICT (github_id) DO UPDATE SET repository_id = EXCLUDED.repository_id, forker_id = EXCLUDED.forker_id`,
+    [event.forkee.id, repositoryId, forkerId]
+  );
   return "stored fork";
 }
 
-async function handlePullRequest(db: pg.Pool, payload: unknown): Promise<string> {
+async function handlePullRequest(client: pg.PoolClient, payload: unknown): Promise<string> {
   const event = parse(pullRequestEventSchema, payload, "pull_request");
   const pr = event.pull_request;
 
+  await observePullRequests(client, [pr.id], [pr.updated_at]);
   if (!TRACKED_PR_ACTIONS.has(event.action)) return `ignored: action "${event.action}" is not tracked`;
 
   // Same rule as the REST sync: a PR is "from a fork" when its source repo
   // differs from the repo it targets, or the source repo has been deleted.
   const fromFork = pr.head.repo === null || pr.head.repo.id !== pr.base.repo.id;
   if (!fromFork) return "ignored: not from a fork";
-  if (!pr.user) return "ignored: author account was deleted";
+  if (!pr.user && pr.state === "open") return "ignored: author account was deleted";
 
+  // A delayed PR snapshot must not replace the total obtained from a fork event or sync.
+  const repositoryId = await upsertRepository(client, {
+    id: event.repository.id,
+    owner: event.repository.owner.login,
+    name: event.repository.name,
+  });
+  // Keep a closure with a deleted author so a delayed open event cannot trigger a warning.
+  const forkerId = pr.user ? await upsertForker(client, {
+    id: pr.user.id,
+    login: pr.user.login,
+    avatarUrl: pr.user.avatar_url,
+  }) : null;
+
+  // Preserve merges and resolve equal-second snapshots in favor of closure unless explicitly reopened.
+  await client.query(
+    `INSERT INTO pull_requests
+       (github_id, repository_id, forker_id, number, title, state, merged_at, created_at, source_updated_at)
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+     ON CONFLICT (github_id) DO UPDATE SET
+       title = EXCLUDED.title,
+       state = EXCLUDED.state,
+       merged_at = EXCLUDED.merged_at,
+       source_updated_at = EXCLUDED.source_updated_at
+     WHERE pull_requests.state <> 'merged' AND (
+       pull_requests.source_updated_at IS NULL
+       OR EXCLUDED.source_updated_at > pull_requests.source_updated_at
+       OR (EXCLUDED.source_updated_at = pull_requests.source_updated_at
+           AND (EXCLUDED.state <> 'open' OR pull_requests.state = 'open' OR $10 = 'reopened'))
+     )`,
+    [
+      pr.id,
+      repositoryId,
+      forkerId,
+      pr.number,
+      pr.title,
+      pr.merged_at ? "merged" : pr.state,
+      pr.merged_at ?? null,
+      pr.created_at,
+      pr.updated_at,
+      event.action,
+    ]
+  );
+  // Author identity can be recovered from an older snapshot, even after a merge.
+  if (forkerId) await client.query(
+    "UPDATE pull_requests SET forker_id = $2 WHERE github_id = $1 AND forker_id IS NULL", [pr.id, forkerId],
+  );
+  return "stored pull request";
+}
+
+// Commit stats and the delivery marker together so a retry can only replay an uncommitted write.
+export async function processWebhook(db: pg.Pool, job: WebhookJob): Promise<string> {
   const client = await db.connect();
   try {
     await client.query("BEGIN");
-    const repositoryId = await upsertRepository(client, {
-      id: event.repository.id,
-      owner: event.repository.owner.login,
-      name: event.repository.name,
-      forksCount: event.repository.forks_count,
-    });
-    const forkerId = await upsertForker(client, {
-      id: pr.user.id,
-      login: pr.user.login,
-      avatarUrl: pr.user.avatar_url,
-    });
-
-    // The WHERE clause is the out-of-order protection. If a newer event for this
-    // PR was already stored, this older one changes nothing. (GitHub timestamps
-    // have one-second resolution, so two events within the same second tie and
-    // the later-processed one wins; that is acceptable for display data.)
+    // A queued job can outlive the receiver's delivery row during an upgrade or lost acknowledgement.
     await client.query(
-      `INSERT INTO pull_requests
-         (github_id, repository_id, forker_id, number, title, state, merged_at, created_at, source_updated_at)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
-       ON CONFLICT (github_id) DO UPDATE SET
-         title = EXCLUDED.title,
-         state = EXCLUDED.state,
-         merged_at = EXCLUDED.merged_at,
-         source_updated_at = EXCLUDED.source_updated_at
-       WHERE pull_requests.source_updated_at IS NULL
-          OR EXCLUDED.source_updated_at >= pull_requests.source_updated_at`,
-      [
-        pr.id,
-        repositoryId,
-        forkerId,
-        pr.number,
-        pr.title,
-        pr.merged_at ? "merged" : pr.state,
-        pr.merged_at ?? null,
-        pr.created_at,
-        pr.updated_at,
-      ]
+      `INSERT INTO webhook_deliveries (delivery_id, event) VALUES ($1, $2)
+       ON CONFLICT (delivery_id) DO NOTHING`, [job.deliveryId, job.event]
+    );
+    const stored = await client.query<{ outcome: string | null; processed_at: Date | null; received_at: string }>(
+      `SELECT outcome, processed_at, received_at::text FROM webhook_deliveries WHERE delivery_id = $1 FOR UPDATE`,
+      [job.deliveryId],
+    );
+    const previous = stored.rows[0];
+    const visibility = privateRepositorySchema.safeParse(job.payload);
+    const needsPrivacyRepair = visibility.success && previous.outcome !== "disabled private widget"
+      && previous.outcome !== "ignored: superseded private observation";
+    if (previous.processed_at && previous.outcome !== null && !needsPrivacyRepair) {
+      await client.query("COMMIT");
+      return previous.outcome;
+    }
+
+    // A private visibility observation is authoritative even when the stats fields are incomplete.
+    let outcome: string;
+    if (visibility.success) {
+      const repo = visibility.data.repository;
+      const applied = await recordPrivateRepository(client, repo.id, repo.updated_at, previous.received_at);
+      outcome = applied ? "disabled private widget" : "ignored: superseded private observation";
+    } else {
+      switch (job.event) {
+        case "fork":
+          outcome = await handleFork(client, job.payload);
+          break;
+        case "pull_request":
+          outcome = await handlePullRequest(client, job.payload);
+          break;
+        default:
+          outcome = `ignored: event "${job.event}" is not handled`;
+      }
+    }
+
+    await client.query(
+      `UPDATE webhook_deliveries SET processed_at = now(), queued_at = COALESCE(queued_at, now()),
+       outcome = $2, error = NULL WHERE delivery_id = $1`,
+      [job.deliveryId, outcome],
     );
     await client.query("COMMIT");
+    return outcome;
   } catch (error) {
     await client.query("ROLLBACK");
     throw error;
   } finally {
     client.release();
   }
-  return "stored pull request";
-}
-
-// the entry point the worker calls for every job: route by event type, run the
-// handler, then record the outcome in webhook_deliveries.
-export async function processWebhook(db: pg.Pool, job: WebhookJob): Promise<string> {
-  let outcome: string;
-  switch (job.event) {
-    case "fork":
-      outcome = await handleFork(db, job.payload);
-      break;
-    case "pull_request":
-      outcome = await handlePullRequest(db, job.payload);
-      break;
-    default:
-      // we may subscribe to more events later; unknown ones are not errors.
-      outcome = `ignored: event "${job.event}" is not handled`;
-  }
-
-  await db.query(
-    `UPDATE webhook_deliveries SET processed_at = now(), outcome = $2, error = NULL WHERE delivery_id = $1`,
-    [job.deliveryId, outcome]
-  );
-  return outcome;
 }

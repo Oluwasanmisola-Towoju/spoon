@@ -45,6 +45,23 @@ function request(opts: { id: string; event?: string; body?: object; signWith?: s
 }
 
 describe("POST /webhooks/github", () => {
+  it("repairs revocation on signed redelivery after a legacy worker ignored privacy", async () => {
+    const app = await setup().appPromise;
+    const id = "route-test-legacy";
+    const repo = 7400202;
+    try {
+      await pool.query("INSERT INTO repositories (github_id, owner, name, widget_enabled) VALUES ($1, 'legacy', 'privacy', TRUE)", [repo]);
+      await pool.query("INSERT INTO webhook_deliveries (delivery_id, event, processed_at, outcome) VALUES ($1, 'repository', now(), 'ignored')", [id]);
+      const res = await app.inject(request({ id, event: "repository", body: { repository: { id: repo, private: true } } }));
+      expect(res.statusCode).toBeLessThan(300);
+      expect((await app.inject("/widget/legacy/privacy.svg")).statusCode).toBe(404);
+    } finally {
+      await app.close();
+      await pool.query("DELETE FROM repositories WHERE github_id = $1", [repo]);
+      await pool.query("DELETE FROM repository_widget_visibility WHERE repository_github_id = $1", [repo]);
+    }
+  });
+
   it("queues a correctly signed webhook and answers 202", async () => {
     const { queued, appPromise } = setup();
     const app = await appPromise;
@@ -78,6 +95,21 @@ describe("POST /webhooks/github", () => {
     await app.close();
   });
 
+  it("rejects a non-JSON webhook before signature processing", async () => {
+    const { queued, appPromise } = setup();
+    const app = await appPromise;
+    try {
+      const response = await app.inject(request({
+        id: "route-test-text",
+        headers: { "content-type": "text/plain" },
+      }));
+      expect(response.statusCode).toBe(415);
+      expect(queued).toHaveLength(0);
+    } finally {
+      await app.close();
+    }
+  });
+
   it("fails closed with 503 when no secret is configured", async () => {
     const { queued, appPromise } = setup({ secret: undefined });
     const app = await appPromise;
@@ -108,7 +140,7 @@ describe("POST /webhooks/github", () => {
     await app.close();
   });
 
-  it("forgets the delivery and answers 500 if queueing fails, so a retry still works", async () => {
+  it("keeps an unacknowledged delivery eligible for redelivery when queueing fails", async () => {
     let failNext = true;
     const queued: WebhookJob[] = [];
     const { appPromise } = setup({
@@ -120,7 +152,7 @@ describe("POST /webhooks/github", () => {
     const app = await appPromise;
     expect((await app.inject(request({ id: "route-test-7" }))).statusCode).toBe(500);
 
-    failNext = false; // GitHub retries the same delivery id
+    failNext = false; // Redeliver the same GitHub delivery ID.
     expect((await app.inject(request({ id: "route-test-7" }))).statusCode).toBe(202);
     expect(queued).toHaveLength(1);
     await app.close();
@@ -131,6 +163,11 @@ describe("POST /webhooks/github", () => {
     const app = await appPromise;
 
     const badBody = "{not json";
+    const badSignature = await app.inject({
+      ...request({ id: "route-test-8" }),
+      payload: badBody,
+    });
+    expect(badSignature.statusCode).toBe(401);
     const res = await app.inject({
       ...request({ id: "route-test-8" }),
       payload: badBody,

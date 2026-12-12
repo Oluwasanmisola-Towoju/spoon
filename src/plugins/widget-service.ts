@@ -4,11 +4,9 @@ import { Redis } from "ioredis";
 import { env } from "../config/env.js";
 import { SwrCache } from "../services/cache.js";
 import { AvatarService } from "../services/avatars.js";
+import type { WidgetServices } from "../types/widget.js";
 
-export interface WidgetServices {
-    cache: { get<T>(key: string, loader: () => Promise<T>): Promise<T> };
-    avatars: { getMany(logins: string[]): Promise<Map<string, string>> }; 
-}
+export type { WidgetServices } from "../types/widget.js";
 
 declare module "fastify" {
     interface FastifyInstance {
@@ -44,9 +42,10 @@ const widgetServicesPlugin: FastifyPluginAsync<{ services?: WidgetServices }> = 
     });
     // ioredis emits "error" events while reconnecting; with no listener,
     // Node would treat that as a crash so we log a warning instead
-    redis.on("error", (error) => app.log.warn({ err: error.message }, "widget cache redis error"));
+    redis.on("error", () => app.log.warn("widget cache redis error"));
 
-    const onError = (message: string, error: unknown) => app.log.warn({ err: error }, message);
+    // Redis diagnostics can include command arguments such as credentials or the cached value.
+    const onError = (message: string) => app.log.warn(message);
 
     // finished SVGs: fresh for 30 minutes (the limit you chose), kept 24 hours.
     const svgCache = new SwrCache(redis, { freshSeconds: 1800, keepSeconds: 86400, onError });

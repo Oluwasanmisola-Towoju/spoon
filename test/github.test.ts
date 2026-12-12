@@ -33,10 +33,10 @@ const nextLink = (page: number) => ({
 describe("getRepo", () => {
   it("maps GitHub's snake_case payload to our shape", async () => {
     const octokit = fakeOctokit(() => ({
-      body: { id: 1296269, name: "Hello-World", owner: user(583231, "octocat"), forks_count: 5000 },
+      body: { id: 1296269, name: "Hello-World", owner: user(583231, "octocat"), forks_count: 5000, private: true },
     }));
     const repo = await createGitHubClient(octokit).getRepo("octocat", "Hello-World");
-    expect(repo).toEqual({ id: 1296269, owner: "octocat", name: "Hello-World", forksCount: 5000 });
+    expect(repo).toEqual({ id: 1296269, owner: "octocat", name: "Hello-World", forksCount: 5000, private: true });
   });
 
   it("throws RepoNotFoundError on 404", async () => {

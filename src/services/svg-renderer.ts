@@ -69,7 +69,7 @@ function renderForkerRow(forker: Forker, index: number, t: Theme, avatar?: strin
     const badge = avatar
         ? `
     <clipPath id="avatar-clip-${index}"><circle cx="35" cy="${y - 5}" r="11"/></clipPath>
-    <image href="${avatar}" x="24" y="${y - 16}" width="22" height="22" clip-path="url(#avatar-clip-${index})" preserveAspectRatio="xMidYMid slice"/>
+    <image href="${escapeXml(avatar)}" x="24" y="${y - 16}" width="22" height="22" clip-path="url(#avatar-clip-${index})" preserveAspectRatio="xMidYMid slice"/>
     <circle cx="35" cy="${y - 5}" r="11" fill="none" stroke="${t.border}"/>`
         : `
     <circle cx="35" cy="${y - 5}" r="11" fill="${t.accent}" fill-opacity="0.2"/>

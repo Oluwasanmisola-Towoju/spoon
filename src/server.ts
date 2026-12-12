@@ -1,4 +1,3 @@
-import { en } from "zod/locales";
 import { buildApp } from "./app.js";
 import { env }  from "./config/env.js";
 
@@ -6,21 +5,27 @@ async function main() {
     const app = await buildApp();
     
     // graceful shutdown when processes stop
-    const shutdown = async (signal: string) => {
+    let shuttingDown = false;
+    const shutdown = (signal: string) => {
+        if (shuttingDown) return;
+        shuttingDown = true;
         app.log.info(`${signal} received, shutting down`);
-        await app.close();
-        process.exit(0);
+        void app.close().then(
+            () => process.exit(0),
+            () => {
+                app.log.error("web server shutdown failed");
+                process.exit(1);
+            },
+        );
     };
     process.on("SIGINT", () => shutdown("SIGINT"));
     process.on("SIGTERM", () => shutdown("SIGTERM"));
 
-    try {
-        await app.listen({ port: env.PORT, host: env.HOST });
-    }
-    catch (err) {
-        app.log.error(err);
-        process.exit(1);
-    }
+    await app.listen({ port: env.PORT, host: env.HOST });
 }
 
-main();
+// Avoid dumping dependency errors containing database or Redis configuration.
+void main().catch(() => {
+    console.error("web server startup failed");
+    process.exit(1);
+});

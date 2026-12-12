@@ -71,7 +71,8 @@ export function createGitHubClient(octokit: Octokit, maxPages = DEFAULT_MAX_PAGE
                     id: data.id,
                     owner: data.owner.login,
                     name: data.name,
-                    forksCount: data.forks_count
+                    forksCount: data.forks_count,
+                    private: data.private,
                 };
             }
             catch (error) {

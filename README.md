@@ -5,7 +5,7 @@ Spoon makes working with GitHub forks less painful, and gives repositories a REA
 It has two halves:
 
 1. **The widget.** An SVG card you embed in a README showing fork count, top forkers (with their real profile pictures), and merged pull requests from forks. It is served from an API and cached, because GitHub READMEs can't run JavaScript.
-2. **The workflow helper** (coming in phase 7). A GitHub App that reacts to fork and PR events, warns about common mistakes (PR from a fork's `main`, wrong base branch, leaked secrets), and can keep opted-in forks synced with upstream.
+2. **The workflow helper.** A GitHub App that tracks fork and PR events and posts advisory comments when a PR opens from its fork's default branch or an open PR's source repository becomes unavailable.
 
 ## Stack
 
@@ -13,18 +13,24 @@ TypeScript, Fastify, PostgreSQL, Redis (BullMQ for jobs and the widget cache), O
 
 ## Getting started
 
-You need Node 20.12 or newer, pnpm, a local PostgreSQL (managed through pgAdmin works fine), and a local Redis.
+You need Node 20.12 or newer, pnpm, and local PostgreSQL and Redis. The included Docker Compose file supplies both services.
 
 ```bash
 pnpm install
-cp .env.example .env      # then fill in the values, see below
+cp .env.example .env      # local database and Redis defaults are already set
+docker compose up -d
 pnpm db:migrate
-pnpm db:seed              # optional demo data (spoon-demo/hello-world)
+pnpm db:seed              # optional demo data (octocat/hello-world)
 pnpm dev                  # the web server
 pnpm dev:worker           # the webhook worker (separate terminal)
 ```
 
-Open http://localhost:3000/health and you should see `{"status":"ok", ...}`. The demo widget lives at http://localhost:3000/widget/spoon-demo/hello-world.
+Open http://localhost:3000/health and you should see `{"status":"ok", ...}`. The demo widget lives at http://localhost:3000/widget/octocat/hello-world.svg.
+
+For the built runtime, run `pnpm build`, then `pnpm start` and `pnpm start:worker`
+in separate terminals. Supply the configuration below through the process environment
+and set `NODE_ENV=production`. Both processes handle `SIGTERM`. The worker finishes
+its active jobs before exiting.
 
 ## Configuration
 
@@ -35,6 +41,7 @@ Open http://localhost:3000/health and you should see `{"status":"ok", ...}`. The
 | `REDIS_URL` | Redis, used by the job queue and the widget cache |
 | `GITHUB_TOKEN` | Optional. Raises the API limit from 60 to 5,000 requests an hour for `pnpm sync` |
 | `GITHUB_WEBHOOK_SECRET` | Shared secret for verifying webhooks (at least 16 characters) |
+| `GITHUB_APP_ID`, `GITHUB_APP_PRIVATE_KEY_PATH` | GitHub App identity and path to its PEM file, required to post advisory comments |
 | `SMEE_URL` | Your smee.io channel, used to forward webhooks to localhost in development |
 
 ## Scripts
@@ -54,23 +61,31 @@ Open http://localhost:3000/health and you should see `{"status":"ok", ...}`. The
 
 ## Using the widget
 
-Sync a repository once so Spoon has its history, then embed the card:
+Run `pnpm sync OWNER/REPO` to backfill and enable the card for a public repository, then embed it:
 
 ```markdown
 ![Fork stats](https://your-host/widget/OWNER/REPO.svg)
 ```
 
-Add `?theme=light` for the light theme. After the first sync, webhooks keep the data current. Webhooks only report events that happen after the GitHub App is installed, so run `pnpm sync` to backfill older history.
+Add `?theme=light` for the light theme. Install the GitHub App on the tracked repository and subscribe to fork, pull request, and repository events for future activity and visibility changes. Run the sync again for existing repositories after upgrading from a version that did not verify visibility. The sync reports partial coverage when the fork or PR listing reaches its page cap.
 
 ## How the pieces fit
 
-A request for a widget goes through a stale-while-revalidate cache in Redis. A stored card is served instantly for 30 minutes. After that, the old card is still served immediately while a fresh one is built in the background, and the stored copy is kept for 24 hours. If Redis is down, widgets are simply built on every request, slower but never broken. Profile pictures are downloaded once from GitHub's avatar host, embedded as base64 (GitHub's image proxy blocks external resources inside SVGs), and cached for a day. A missing avatar falls back to the initial-letter badge.
+A widget request checks the repository's visibility and stats revision in PostgreSQL. A committed fork or merge refreshes each theme on its next request to Spoon. For an unchanged revision, Redis serves the stored card for 30 minutes before refreshing it in the background. The last successful SVG is retained for 24 hours and can be served on refresh failure. If Redis is down, Spoon can render directly from PostgreSQL. Avatar images have their own day-long cache and are embedded as base64 because GitHub's image proxy blocks external resources inside SVGs. A missing avatar falls back to an initial.
 
-GitHub webhooks arrive at `POST /webhooks/github`. The server verifies the HMAC signature over the raw body, deduplicates by delivery id, saves a record, puts the job on a BullMQ queue and answers `202` quickly. A separate worker process picks jobs up, validates the payload, and writes to PostgreSQL, retrying with backoff on temporary failures and giving up at once on permanently malformed payloads. Every delivery's outcome is recorded in the `webhook_deliveries` table, which is the first place to look when something seems off.
+GitHub webhooks arrive at `POST /webhooks/github`. The server verifies the HMAC signature over the raw body, deduplicates by delivery ID, puts the job on a BullMQ queue and answers `202`. The worker commits stats before checking for advisories. In `webhook_deliveries`, `outcome` describes ingestion, and `warning_outcome` and `warning_detail` describe the GitHub comment. A warning can be posted, skipped, deferred, failed, or unresolved. Spoon retries temporary failures and waits for GitHub's indicated retry time when rate limited. An unconfirmed post is retried through marker lookup so it cannot produce a second comment.
+
+An unacknowledged queue submission remains eligible for GitHub redelivery under the same delivery ID. When reconciling a comment, Spoon verifies that the hidden marker belongs to its own GitHub App.
+
+## Local verification
+
+Start the Compose services and wait for PostgreSQL and Redis to accept connections. Run `pnpm db:migrate`, `pnpm typecheck`, `pnpm test`, and `pnpm build` from a clean `dist` directory. The worker tests require reachable Redis and exercise signed webhooks, both widget themes, and both advisories using simulated GitHub responses. A skipped worker suite leaves the local workflow unverified.
+
+Start the built processes with local environment values and check `/health` and the SVG for a seeded or backfilled repository. For a live GitHub smoke test, use a designated public test repository with the App installed. Backfill it, create a fork, open a PR from that fork's default branch, confirm one advisory, and merge the PR. Check the fork and merge totals on the next requests to Spoon.
 
 ## Known limitations
 
-Only the newest 1,000 pull requests of a repository are read during a sync. Pull request authors who haven't forked count toward the merged total but not the top-forkers list. A widget can be up to 30 minutes behind the database. Two pull request events with identical one-second timestamps can't be ordered against each other.
+A sync reads up to the newest 1,000 forks and 1,000 pull requests. Pull request authors who haven't forked count toward the merged total. GitHub's image proxy may retain a card it already cached, including after Spoon revokes access at the origin. When pull request events share a timestamp, Spoon preserves a recorded merge and gives closure priority over a stale opening.
 
 ## Build phases
 
@@ -106,3 +121,23 @@ test/              tests
 ## License
 
 MIT
+
+### Recovering a PR warning
+
+Find the warning by repository GitHub ID, PR number and exact hidden marker in
+`pull_request_warnings`. After repairing permissions for a rejected POST, run
+`SELECT recover_pr_warning(123, 42, '<!-- spoon:pr-from-default-branch -->', 'permission-repaired');`
+with the affected warning's identifiers. A true result releases that warning.
+Retry the retained failed delivery job using BullMQ's `Job.retry()`, or process
+a new eligible delivery. Both paths check the GitHub marker before sending.
+
+For an unconfirmed POST, first stop and drain workers that could still dispatch
+it. Check GitHub and the original request trace. A missing marker alone is
+insufficient evidence. Use the same function with `confirmed-unsent` only when
+independent evidence proves the request never went out. Otherwise keep the
+claim for read-only marker reconciliation. A confirmed posted claim stays final.
+
+On a rolling upgrade, stop legacy consumers before enabling the new public
+origin. Run the migrations and replace the webhook receiver and workers.
+Redeliver any private-repository deliveries acknowledged by a legacy worker
+during cutover. The signed receiver applies revocation before acknowledgement.

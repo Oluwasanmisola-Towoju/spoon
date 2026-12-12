@@ -12,6 +12,8 @@ declare module "fastify" {
 // pool keeps a handful of connections and lends them out per query
 export default fp(async (app) => {
     const pool = new pg.Pool({ connectionString: env.DATABASE_URL, max: 10 });
+    // PostgreSQL reports idle connection failures outside the active query promise.
+    pool.on("error", () => app.log.error("idle database connection failed"));
 
     // know if databasse is unreachable at a boot
     await pool.query("SELECT 1");

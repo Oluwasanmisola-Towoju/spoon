@@ -14,3 +14,9 @@ export interface WidgetData {
 
 // visual theme renderer
 export type ThemeName = "dark" | "light";
+
+// The renderer uses separate cache and avatar capabilities so either can degrade independently.
+export interface WidgetServices {
+    cache: { get<T>(key: string, loader: () => Promise<T>, revision?: string): Promise<T> };
+    avatars: { getMany(logins: string[]): Promise<Map<string, string>> };
+}

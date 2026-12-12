@@ -1,4 +1,4 @@
-import { UnrecoverableError, Worker } from "bullmq"
+import { Backoffs, DelayedError, UnrecoverableError, Worker } from "bullmq"
 import type pg from "pg";
 import { createRedisConnection } from "../queue/connections.js";
 import { WEBHOOK_QUEUE_NAME } from "../queue/webhook-queue.js";
@@ -12,68 +12,86 @@ interface WorkerOptions {
     checker?: PullRequestChecker | null;
 }
 
+// A terminal advisory failure already has a dedicated outcome, separate from stats errors.
+class PermanentWarningError extends UnrecoverableError {}
+
 export function createWebhookWorker(db: pg.Pool, redisUrl: string, options: WorkerOptions = {}) {
     const connection = createRedisConnection(redisUrl);
 
     const worker = new Worker<WebhookJob>(
         options.queueName ?? WEBHOOK_QUEUE_NAME,
-        async (job) => {
+        async (job, token) => {
+            let ingested = false;
             try {
-                // Step 1: store the event, exactly as before. If this throws,
-                // nothing below runs and the job is retried as usual.
+                // Ingestion commits once per delivery, even when the advisory is retried.
                 const outcome = await processWebhook(db, job.data);
 
-                // Step 2: the data is now safely in Postgres, so run the rules.
-                // Only pull request events are judged, and only when the App is configured.
-                if (options.checker && job.data.event === "pull_request") {
-                    let checkOutcome: string;
-                    try {
-                        checkOutcome = await options.checker(job.data.payload);
-                    } catch (error) {
-                        // Rethrown with a clear prefix so the "error" column in
-                        // webhook_deliveries says exactly which step failed. The
-                        // job is retried; that is safe because storing is an upsert
-                        // and the GitHub comment carries a marker, so repeating
-                        // either step can never duplicate anything.
-                        const message = error instanceof Error ? error.message : String(error);
-                        throw new Error(`pull request checks failed: ${message}`);
-                    }
+                ingested = true;
 
-                    // Append what the checks did to the delivery's recorded outcome,
-                    // e.g. "stored pull request | checks done: posted default-branch warning".
+                // The data is safely in Postgres. Record the advisory result separately.
+                if (job.data.event === "pull_request") {
+                    const result = await options.checker?.(job.data.payload, job.data.deliveryId)
+                        ?? { status: "skipped", detail: "GitHub App not configured" };
+                    // Count starts because moving a job to delayed does not increment attemptsMade.
+                    const exhausted = result.retry && job.attemptsStarted >= (job.opts.attempts ?? 1);
+                    const status = exhausted && result.status === "deferred" ? "failed" : result.status;
+                    const detail = exhausted ? `${result.detail} (retry budget exhausted)` : result.detail;
                     await db.query(
-                        `UPDATE webhook_deliveries SET outcome = outcome || ' | ' || $2 WHERE delivery_id = $1`,
-                        [job.data.deliveryId, checkOutcome]
+                        `UPDATE webhook_deliveries SET warning_outcome = $2, warning_detail = $3
+                         WHERE delivery_id = $1 AND warning_outcome IS DISTINCT FROM 'posted'`,
+                        [job.data.deliveryId, status, detail]
                     );
-                    return `${outcome} | ${checkOutcome}`;
+                    if (status === "failed" || exhausted) throw new PermanentWarningError(detail);
+                    if (result.retry) {
+                        // Reuse the queue's configured policy while honoring GitHub's absolute deadline.
+                        const policy = Backoffs.normalize(job.opts.backoff ?? 0);
+                        const backoff = policy ? await Backoffs.calculate(policy, job.attemptsStarted, new Error(detail), job) : 0;
+                        await job.moveToDelayed(Math.max(Date.now() + (backoff ?? 0), result.retryAt ?? 0), token);
+                        throw new DelayedError();
+                    }
                 }
 
                 return outcome;
             }
             catch (error) {
-                if (error instanceof PermanentWebhookError) throw new UnrecoverableError(error.message);
-                throw error;
+                // Keep backend diagnostics and payload values out of BullMQ, PostgreSQL, and logs.
+                if (error instanceof DelayedError || error instanceof PermanentWarningError) throw error;
+                const permanent = error instanceof PermanentWebhookError;
+                const detail = ingested ? "Advisory processing failed" : permanent ? error.message : "Webhook processing failed";
+                try {
+                    // Await failure recording before BullMQ can start a retry that clears the error.
+                    if (ingested) {
+                        const exhausted = job.attemptsStarted >= (job.opts.attempts ?? 1);
+                        await db.query(`UPDATE webhook_deliveries SET warning_outcome = $2, warning_detail = $3
+                            WHERE delivery_id = $1 AND warning_outcome IS DISTINCT FROM 'posted'`,
+                            [job.data.deliveryId, exhausted ? "failed" : "deferred", detail]);
+                    } else await db.query(
+                        "UPDATE webhook_deliveries SET error = $2 WHERE delivery_id = $1 AND processed_at IS NULL",
+                        [job.data.deliveryId, detail],
+                    );
+                } catch {
+                    console.error("[worker] could not record webhook processing failure");
+                }
+                throw permanent ? new UnrecoverableError(detail) : new Error(detail);
             }
         },
         { connection, concurrency: options.concurrency ?? 5 }
     );
 
     worker.on("failed", (job, error) => {
-        console.error(`[worker] job ${job?.id} failed: ${error.message}`);
-        if (job?.data.deliveryId) {
-            db.query("UPDATE webhook_deliveries SET error = $2 WHERE delivery_id = $1", [
-                job.data.deliveryId,
-                error.message.slice(0, 1000)
-            ]).catch((e: Error) => console.error("[worker] could not record failure:", e.message));
-        }
+        if (error instanceof PermanentWarningError) return;
+        console.error("[worker] webhook job failed");
     });
-    worker.on("error", (error) => console.error("[worker] error:", error.message));
+    worker.on("error", () => console.error("[worker] queue error"));
 
     return {
         worker,
         async close() {
-            await worker.close(); // waits for in flight jobs to finish
-            connection.disconnect();
+            try {
+                await worker.close(); // waits for in flight jobs to finish
+            } finally {
+                connection.disconnect();
+            }
         }
     };
 }

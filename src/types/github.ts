@@ -9,6 +9,7 @@ export interface GitHubRepo {
     owner: string;
     name: string;
     forksCount: number;
+    private: boolean;
 }
 
 export interface GitHubFork {

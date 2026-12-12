@@ -6,8 +6,10 @@ services:
       POSTGRES_USER: postgres
       POSTGRES_PASSWORD: postgres
       POSTGRES_DB: spoon
+      # Use the image's available UTF-8 locale when initializing a new volume.
+      LANG: C.UTF-8
     ports:
-      - "5432:5432"
+      - "127.0.0.1:5432:5432"
     volumes:
       # Named volume so data survives container restarts
       - pgdata:/var/lib/postgresql/data
@@ -16,7 +18,7 @@ services:
   redis:
     image: redis:7
     ports:
-      - "6379:6379"
+      - "127.0.0.1:6379:6379"
 
 volumes:
   pgdata:

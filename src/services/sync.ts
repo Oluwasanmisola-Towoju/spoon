@@ -1,6 +1,7 @@
 import type pg from "pg";
 import type { GitHubClient, GitHubUser } from "../types/github.js";
-import { upsertRepository } from "./store.js";
+import { observePullRequests, disableWidget, upsertRepository } from "./store.js";
+import { RepoNotFoundError } from "./github.js";
 
 export interface SyncSummary {
     repository: string;
@@ -19,14 +20,42 @@ export async function syncRepository(
     owner: string,
     repo: string
 ): Promise<SyncSummary> {
-    // reach GH fist before touching the database
-    const repoInfo = await github.getRepo(owner, repo);
-
-    // the fork list and PR list don't depend on each other, so we can fetch them in parallel
-    const [forks, prs] = await Promise.all([
-        github.listForks(owner, repo),
-        github.listForkPullRequests(owner, repo, repoInfo.id)
-    ]);
+    // Keep a database-clock timestamp from before the visibility request so a later private observation wins.
+    const { rows: [start] } = await db.query<{ started_at: string }>("SELECT clock_timestamp()::text AS started_at");
+    let repoInfo;
+    let forks;
+    let prs;
+    try {
+        // Disable a previously public card before requesting any repository history.
+        repoInfo = await github.getRepo(owner, repo);
+        if (repoInfo.private !== false) {
+            await disableWidget(db, repoInfo.id, { owner, repo });
+            throw new RepoNotFoundError(owner, repo);
+        }
+        // The fork and PR lists can be fetched independently.
+        [forks, prs] = await Promise.all([
+            github.listForks(owner, repo),
+            github.listForkPullRequests(owner, repo, repoInfo.id),
+        ]);
+        // The slug and visibility may have changed during pagination.
+        const current = await github.getRepo(owner, repo);
+        if (current.private !== false) await disableWidget(db, current.id, { owner, repo });
+        if (current.private !== false || current.id !== repoInfo.id) throw new RepoNotFoundError(owner, repo);
+    } catch (error) {
+        if (error instanceof RepoNotFoundError) {
+            if (repoInfo?.private === false) {
+                await disableWidget(db, repoInfo.id);
+            } else if (!repoInfo) {
+                // GitHub returns the same 404 for a missing repo and a private repo the token cannot see.
+                const known = await db.query<{ github_id: string }>(
+                    `SELECT github_id FROM repositories WHERE lower(owner) = lower($1) AND lower(name) = lower($2)`,
+                    [owner, repo],
+                );
+                if (known.rows[0]) await disableWidget(db, known.rows[0].github_id);
+            }
+        }
+        throw error;
+    }
 
     // since a person can show up as a fork owner AND as a PR author, we de-duplicate by GH using a Map keyed by user ID
     const people = new Map<number, GitHubUser>();
@@ -42,11 +71,32 @@ export async function syncRepository(
     try {
         await client.query("BEGIN");
 
+        await observePullRequests(client, prs.items.map(p => p.id), prs.items.map(p => p.updatedAt));
+
+        // Lock the visibility record before publishing stats. A privacy event that arrives during
+        // pagination prevents publication, even when the repository had no previous widget.
+        await client.query(
+            "INSERT INTO repository_widget_visibility (repository_github_id) VALUES ($1) ON CONFLICT DO NOTHING",
+            [repoInfo.id]
+        );
+        const visibility = await client.query(
+            `SELECT 1 FROM repository_widget_visibility WHERE repository_github_id = $1
+             AND (private_observed_at IS NULL OR private_observed_at < $2) FOR UPDATE`, [repoInfo.id, start.started_at]
+        );
+        if (!visibility.rowCount) throw new RepoNotFoundError(owner, repo);
+
+        // A delayed private payload older than this verified public observation cannot revoke it.
+        await client.query(`UPDATE repository_widget_visibility SET public_observed_at = GREATEST(public_observed_at, $2)
+            WHERE repository_github_id = $1`, [repoInfo.id, start.started_at]);
+
         // repo upsert lives in store.ts now, sice webhook handlers need the exact same logic
-        const repositoryId = await upsertRepository(client, repoInfo);
+        const repositoryId = await upsertRepository(client, { ...repoInfo, forksCountObservedAt: start.started_at });
 
         // only a full sync marks the repo as freshly synced, webhook events only know aboout 1 fork or 1 PR
-        await client.query("UPDATE repositories SET last_synced_at = now() WHERE id = $1", [repositoryId]);
+        await client.query(
+            "UPDATE repositories SET last_synced_at = now(), widget_enabled = TRUE WHERE id = $1",
+            [repositoryId]
+        );
 
         // upsert all people in 1 statement with unnest()
         const list = [...people.values()];
@@ -99,8 +149,12 @@ export async function syncRepository(
                 source_updated_at = EXCLUDED.source_updated_at
                 -- webhooks may have delivered something newer than this sync saw.
                 -- never let older data overwrite newer data.
-                WHERE pull_requests.source_updated_at IS NULL
-                    OR EXCLUDED.source_updated_at >= pull_requests.source_updated_at`,
+                WHERE pull_requests.state <> 'merged' AND (
+                    pull_requests.source_updated_at IS NULL
+                    OR EXCLUDED.source_updated_at > pull_requests.source_updated_at
+                    OR (EXCLUDED.source_updated_at = pull_requests.source_updated_at
+                        AND (EXCLUDED.state <> 'open' OR pull_requests.state = 'open'))
+                )`,
                 [
                 repositoryId,
                 prs.items.map((p) => p.id),
@@ -113,12 +167,20 @@ export async function syncRepository(
                 prs.items.map((p) => p.updatedAt),
                 ]
             );
+            // Recover identity independently of state freshness, including for merged rows.
+            await client.query(
+                `UPDATE pull_requests pr SET forker_id = known.forker_id
+                 FROM unnest($1::bigint[], $2::bigint[]) AS known(github_id, forker_id)
+                 WHERE pr.github_id = known.github_id AND pr.forker_id IS NULL`,
+                [prs.items.map(p => p.id), prs.items.map(p => internalId(p.author))],
+            );
         }
 
         if (forks.complete) {
+            // A fork recorded after the listing began may be absent from the older snapshot.
             await client.query(
-                `DELETE FROM forks WHERE repository_id = $1 AND github_id <> ALL($2::bigint[])`,
-                [repositoryId, forks.items.map((f) => f.id)]
+                `DELETE FROM forks WHERE repository_id = $1 AND github_id <> ALL($2::bigint[]) AND created_at <= $3`,
+                [repositoryId, forks.items.map((f) => f.id), start.started_at]
             );
         }
 
