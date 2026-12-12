@@ -8,4 +8,5 @@ dist
 .copilot/skills/
 docs
 skills-lock.json
-.scratch/
+.scratch/docker-compose.override.yml
+docker-compose.override.yml

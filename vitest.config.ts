@@ -15,6 +15,7 @@ function loadDotEnv(): Record<string, string> {
 
 export default defineConfig({
     test: {
+        include: ["test/**/*.test.ts"],
         // Explicit test service settings take precedence over the developer's .env.
         env: {
             ...Object.fromEntries(Object.entries(loadDotEnv()).map(([key, value]) => [key, process.env[key] ?? value])),
