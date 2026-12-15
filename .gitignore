@@ -10,3 +10,4 @@ docs
 skills-lock.json
 .scratch/docker-compose.override.yml
 docker-compose.override.yml
+.scratch
