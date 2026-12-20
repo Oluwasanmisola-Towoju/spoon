@@ -346,14 +346,14 @@ function rateLimitedWarning(retryAt: number): WarningResult {
 }
 
 // Respect quota rejections observed by any worker on the same installation.
-async function installationDeadline(db: Queryable, installationId: number): Promise<number> {
+export async function installationDeadline(db: Queryable, installationId: number): Promise<number> {
   const { rows } = await db.query<{ retry_at: Date }>(
     "SELECT retry_at FROM installation_comment_cooldowns WHERE installation_id = $1 AND retry_at > now()", [installationId],
   );
   return rows[0]?.retry_at.getTime() ?? 0;
 }
 
-async function recordDeadline(db: Queryable, installationId: number, retryAt: number) {
+export async function recordDeadline(db: Queryable, installationId: number, retryAt: number) {
   await db.query(`INSERT INTO installation_comment_cooldowns VALUES ($1, $2)
     ON CONFLICT (installation_id) DO UPDATE SET retry_at = GREATEST(installation_comment_cooldowns.retry_at, EXCLUDED.retry_at)`,
     [installationId, new Date(retryAt)]);

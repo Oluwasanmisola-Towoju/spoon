@@ -47,6 +47,8 @@ export function pullRequestEvent(opts: {
   authorId?: number;
   authorLogin?: string;
   deletedAuthor?: boolean;
+  headSha?: string;
+  draft?: boolean;
 } = {}) {
   const repo = opts.repo ?? DEMO_REPO;
   const closed = opts.closed ?? opts.merged ?? false;
@@ -58,12 +60,14 @@ export function pullRequestEvent(opts: {
       number: opts.number ?? 1,
       title: opts.title ?? "Add a feature",
       state: closed ? "closed" : "open",
+      draft: opts.draft ?? false,
       merged_at: opts.merged ? "2026-04-02T00:00:00Z" : null,
       created_at: "2026-04-01T00:00:00Z",
       updated_at: opts.updatedAt ?? "2026-04-01T00:00:00Z",
       user: opts.deletedAuthor ? null : user(opts.authorId ?? 7_100_001, opts.authorLogin ?? "new-forker"),
       head: {
         ref: opts.headRef ?? "main",
+        sha: opts.headSha ?? "a".repeat(40),
         repo: opts.deletedFork ? null : { id: opts.fromFork === false ? repo.id : 7_999_999, default_branch: opts.defaultBranch ?? "main" },
       },
       base: { repo: repository(repo) },

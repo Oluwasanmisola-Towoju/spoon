@@ -183,8 +183,14 @@ const filesSchema = z.array(z.object({
     patch: z.string().optional(),
 }));
 
+const livePullRequestSchema = z.object({
+    state: z.string(),
+    head: z.object({ sha: z.string() }),
+    base: z.object({ repo: z.object({ private: z.boolean() }) }),
+});
+
 // Validation details can quote the response, so replace them with a fixed message.
-function parseResponse<T>(schema: z.ZodType<T>, data: unknown): T {
+export function parseResponse<T>(schema: z.ZodType<T>, data: unknown): T {
     const parsed = schema.safeParse(data);
     if (!parsed.success) throw new Error("GitHub returned an unexpected response");
     return parsed.data;
@@ -198,6 +204,12 @@ export function createPullRequestReader(octokit: Octokit): PullRequestReader {
     }).catch(throwCommentError);
 
     return {
+        async getPullRequest(repositoryId, number) {
+            const { data } = await get("/repositories/{repositoryId}/pulls/{number}", { repositoryId, number });
+            const pr = parseResponse(livePullRequestSchema, data);
+            return { open: pr.state === "open", headSha: pr.head.sha, private: pr.base.repo.private };
+        },
+
         async listPatches(repositoryId, number) {
             const result: PullRequestPatches = { files: [], skippedFiles: 0, moreFiles: false };
             let bytesLeft = MAX_PATCH_BYTES;

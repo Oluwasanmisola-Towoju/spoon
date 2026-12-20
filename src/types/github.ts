@@ -58,7 +58,21 @@ export interface PullRequestPatches {
     moreFiles: boolean; // true when GitHub has more files and their number is unknown
 }
 
+// The live facts that decide whether a scan result may still be used.
+export interface LivePullRequest {
+    open: boolean;
+    headSha: string;
+    private: boolean; // visibility of the repository receiving the PR
+}
+
+// What the owner currently allows this App installation to do.
+export interface InstallationAccess {
+    suspended: boolean;
+    canWritePullRequests: boolean;
+}
+
 // The reads that secret scanning needs from GitHub.
 export interface PullRequestReader {
+    getPullRequest(repositoryId: number, number: number): Promise<LivePullRequest>;
     listPatches(repositoryId: number, number: number): Promise<PullRequestPatches>;
 }

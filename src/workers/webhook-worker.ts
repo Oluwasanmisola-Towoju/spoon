@@ -4,6 +4,7 @@ import { createRedisConnection } from "../queue/connections.js";
 import { WEBHOOK_QUEUE_NAME } from "../queue/webhook-queue.js";
 import { PermanentWebhookError, processWebhook } from "../services/webhook-handlers.js";
 import { WarningProcessingError, type WarningResult } from "../services/pr-checks.js";
+import type { ScanDispatcher } from "../services/secret-scan-store.js";
 import { recordDeliveryWarning } from "../services/store.js";
 import type { WebhookJob } from "../types/webhook.js";
 import type { PullRequestChecker } from "../services/pr-checker.js";
@@ -12,6 +13,7 @@ interface WorkerOptions {
     queueName?: string;
     concurrency?: number;
     checker?: PullRequestChecker | null;
+    scans?: { enabled(): boolean; dispatcher: ScanDispatcher };
 }
 
 // A terminal advisory failure already has a dedicated outcome, separate from stats errors.
@@ -35,9 +37,15 @@ export function createWebhookWorker(db: pg.Pool, redisUrl: string, options: Work
             let ingested = false;
             try {
                 // Ingestion commits once per delivery, even when the advisory is retried.
-                const outcome = await processWebhook(db, job.data);
+                const outcome = await processWebhook(db, job.data, { scanSecrets: options.scans?.enabled() });
 
                 ingested = true;
+
+                // A queue failure here must not hold back advisories. Recovery finds the stored request.
+                if (options.scans?.enabled()) {
+                    await options.scans.dispatcher.dispatch(job.data.deliveryId)
+                        .catch(() => console.error("[worker] secret scan left for recovery"));
+                }
 
                 // The data is safely in Postgres. Record the advisory result separately.
                 if (job.data.event === "pull_request") {

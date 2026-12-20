@@ -1,0 +1,121 @@
+import type pg from "pg";
+import { z } from "zod";
+import type { SecretScanQueue } from "../queue/secret-scan-queue.js";
+import type { SecretScanJob } from "../types/secret-scan.js";
+import type { PullRequestScan } from "./secret-scanner.js";
+import type { Queryable } from "./store.js";
+
+// A pending scan as the worker reads it back from PostgreSQL.
+export interface PendingScan extends SecretScanJob {
+    installationId: number;
+    deliveryId: string | null;
+    requests: number;
+}
+
+// Only these fields decide whether an event asks for a scan. Live state is checked later.
+const scanEventSchema = z.object({
+    action: z.enum(["opened", "reopened", "synchronize"]),
+    installation: z.object({ id: z.number().int() }),
+    pull_request: z.object({
+        number: z.number().int(),
+        state: z.literal("open"),
+        head: z.object({ sha: z.string().regex(/^[0-9a-f]{40,64}$/) }),
+        base: z.object({ repo: z.object({ id: z.number().int() }) }),
+    }),
+});
+
+// Runs inside the webhook's transaction, so a stored event can never lose its scan request.
+export async function requestScanForEvent(client: pg.PoolClient, payload: unknown, deliveryId: string): Promise<void> {
+    const event = scanEventSchema.safeParse(payload);
+    if (!event.success) return; // any other event leaves the added lines unchanged
+    const { installation, pull_request: pr } = event.data;
+    await requestScan(client, { repositoryId: pr.base.repo.id, number: pr.number, headSha: pr.head.sha }, installation.id, deliveryId);
+}
+
+// Create a scan, or reopen a finished one only when its result no longer describes the PR.
+export async function requestScan(db: Queryable, scan: SecretScanJob, installationId: number, deliveryId?: string): Promise<void> {
+    await db.query(
+        `INSERT INTO secret_scans (repository_github_id, pull_request_number, head_sha, installation_id, delivery_id)
+         VALUES ($1, $2, $3, $4, $5)
+         ON CONFLICT (repository_github_id, pull_request_number, head_sha) DO UPDATE SET
+           status = 'pending', attempts = 0, requests = secret_scans.requests + 1, installation_id = EXCLUDED.installation_id,
+           delivery_id = COALESCE(EXCLUDED.delivery_id, secret_scans.delivery_id), detail = NULL, requested_at = now(), finished_at = NULL
+         WHERE secret_scans.status IN ('superseded', 'blocked', 'failed')
+            OR (secret_scans.status = 'pending' AND secret_scans.attempts > 0 AND EXCLUDED.delivery_id IS NOT NULL)
+            OR (secret_scans.status = 'completed' AND NOT EXISTS (SELECT FROM secret_scan_pull_requests latest
+                WHERE latest.repository_github_id = $1 AND latest.pull_request_number = $2 AND latest.scanned_head_sha = $3))`,
+        [scan.repositoryId, scan.number, scan.headSha, installationId, deliveryId ?? null],
+    );
+}
+
+const keyOf = (scan: SecretScanJob) => [scan.repositoryId, scan.number, scan.headSha];
+
+export async function loadPendingScan(db: Queryable, job: SecretScanJob): Promise<PendingScan | null> {
+    const { rows } = await db.query<{ installation_id: string; delivery_id: string | null; requests: number }>(
+        `SELECT installation_id, delivery_id, requests FROM secret_scans
+         WHERE repository_github_id = $1 AND pull_request_number = $2 AND head_sha = $3 AND status = 'pending'`, keyOf(job),
+    );
+    const row = rows[0];
+    return row ? { ...job, installationId: Number(row.installation_id), deliveryId: row.delivery_id, requests: row.requests } : null;
+}
+
+// Count the attempt before doing any work, so a crash still uses up part of the budget.
+export async function startAttempt(db: Queryable, scan: PendingScan): Promise<number> {
+    const { rows } = await db.query<{ attempts: number }>(
+        `UPDATE secret_scans SET attempts = attempts + 1
+         WHERE repository_github_id = $1 AND pull_request_number = $2 AND head_sha = $3 RETURNING attempts`, keyOf(scan),
+    );
+    return rows[0].attempts;
+}
+
+// Close a scan without a result. Returns false when a newer event asked for the same head meanwhile.
+export async function closeScan(db: Queryable, scan: PendingScan, status: "superseded" | "blocked" | "failed", detail: string): Promise<boolean> {
+    const closed = await db.query(
+        `UPDATE secret_scans SET status = $4, detail = $5, finished_at = now()
+         WHERE repository_github_id = $1 AND pull_request_number = $2 AND head_sha = $3 AND status = 'pending' AND requests = $6`,
+        [...keyOf(scan), status, detail, scan.requests],
+    );
+    return closed.rowCount === 1;
+}
+
+// Wait for this PR's lock, so scans of different heads finish strictly one after another.
+export async function lockPullRequest(client: pg.PoolClient, scan: SecretScanJob): Promise<void> {
+    await client.query(`INSERT INTO secret_scan_pull_requests (repository_github_id, pull_request_number)
+        VALUES ($1, $2) ON CONFLICT DO NOTHING`, [scan.repositoryId, scan.number]);
+    await client.query(`SELECT 1 FROM secret_scan_pull_requests
+        WHERE repository_github_id = $1 AND pull_request_number = $2 FOR UPDATE`, [scan.repositoryId, scan.number]);
+}
+
+// Store counts only, and remember this head as the PR's latest scanned state.
+export async function completeScan(client: pg.PoolClient, scan: PendingScan, result: PullRequestScan, detail: string): Promise<void> {
+    await client.query(
+        `UPDATE secret_scans SET status = 'completed', finding_count = $4, skipped_files = $5, more_files = $6,
+         complete = $7, detail = $8, finished_at = now()
+         WHERE repository_github_id = $1 AND pull_request_number = $2 AND head_sha = $3`,
+        [...keyOf(scan), result.findings.length, result.skippedFiles, result.moreFiles, result.complete, detail],
+    );
+    await client.query(`UPDATE secret_scan_pull_requests SET scanned_head_sha = $3
+        WHERE repository_github_id = $1 AND pull_request_number = $2`, keyOf(scan));
+}
+
+export interface ScanDispatcher {
+    dispatch(deliveryId: string): Promise<void>;
+    recover(): Promise<void>;
+}
+
+// Moves pending rows from PostgreSQL to the queue. Queueing the same scan twice is harmless.
+export function createScanDispatcher(db: Queryable, queue: SecretScanQueue): ScanDispatcher {
+    const enqueue = async (deliveryId: string | null) => {
+        const { rows } = await db.query<{ repository_github_id: string; pull_request_number: number; head_sha: string }>(
+            `SELECT repository_github_id, pull_request_number, head_sha FROM secret_scans
+             WHERE status = 'pending' AND ($1::text IS NULL OR delivery_id = $1) ORDER BY requested_at LIMIT 500`, [deliveryId],
+        );
+        for (const row of rows) {
+            await queue.add({ repositoryId: Number(row.repository_github_id), number: row.pull_request_number, headSha: row.head_sha });
+        }
+    };
+    return {
+        dispatch: (deliveryId) => enqueue(deliveryId),
+        recover: () => enqueue(null), // finds scans whose job was lost or never queued
+    };
+}

@@ -1,6 +1,7 @@
 import type pg from "pg";
 import { z } from "zod";
 import type { WebhookJob } from "../types/webhook.js";
+import { requestScanForEvent } from "./secret-scan-store.js";
 import { observePullRequests, recordPrivateRepository, upsertForker, upsertRepository } from "./store.js";
 
 // a payload that can never succeed, however many times we retry (wrong shape,
@@ -160,7 +161,7 @@ async function handlePullRequest(client: pg.PoolClient, payload: unknown): Promi
 }
 
 // Commit stats and the delivery marker together so a retry can only replay an uncommitted write.
-export async function processWebhook(db: pg.Pool, job: WebhookJob): Promise<string> {
+export async function processWebhook(db: pg.Pool, job: WebhookJob, options: { scanSecrets?: boolean } = {}): Promise<string> {
   const client = await db.connect();
   try {
     await client.query("BEGIN");
@@ -195,6 +196,7 @@ export async function processWebhook(db: pg.Pool, job: WebhookJob): Promise<stri
           break;
         case "pull_request":
           outcome = await handlePullRequest(client, job.payload);
+          if (options.scanSecrets) await requestScanForEvent(client, job.payload, job.deliveryId);
           break;
         default:
           outcome = `ignored: event "${job.event}" is not handled`;
