@@ -45,7 +45,20 @@ export interface PullRequestFacts {
 // What Spoon needs from GitHub. A fake of this is all a test requires.
 export interface PrCommentApi {
   hasComment(repositoryId: number, number: number, marker: string): Promise<boolean>;
-  createComment(repositoryId: number, number: number, body: string): Promise<void>;
+  createComment(repositoryId: number, number: number, body: string): Promise<unknown>;
+}
+
+// A comment this App wrote. Comments by anyone else are never returned in this shape.
+export interface AdvisoryComment {
+  id: number;
+  body: string;
+}
+
+// An advisory that changes over time also needs its comment's ID and a way to edit it.
+export interface AdvisoryCommentApi {
+  findComment(repositoryId: number, number: number, marker: string): Promise<AdvisoryComment | null>;
+  createComment(repositoryId: number, number: number, body: string): Promise<number | undefined>;
+  updateComment(repositoryId: number, commentId: number, body: string): Promise<void>;
 }
 
 export interface WarningResult {

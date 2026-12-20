@@ -42,6 +42,7 @@ its active jobs before exiting.
 | `GITHUB_TOKEN` | Optional. Raises the API limit from 60 to 5,000 requests an hour for `pnpm sync` |
 | `GITHUB_WEBHOOK_SECRET` | Shared secret for verifying webhooks (at least 16 characters) |
 | `GITHUB_APP_ID`, `GITHUB_APP_PRIVATE_KEY_PATH` | GitHub App identity and path to its PEM file, required to post advisory comments |
+| `SECRET_SCANNING_ENABLED` | `false` by default. Set to exactly `true` to let the worker scan public PRs and post secret advisories |
 | `SMEE_URL` | Your smee.io channel, used to forward webhooks to localhost in development |
 
 ## Scripts
@@ -76,6 +77,20 @@ A widget request checks the repository's visibility and stats revision in Postgr
 GitHub webhooks arrive at `POST /webhooks/github`. The server verifies the HMAC signature over the raw body, deduplicates by delivery ID, puts the job on a BullMQ queue and answers `202`. The worker commits stats before checking for advisories. In `webhook_deliveries`, `outcome` describes ingestion, and `warning_outcome` and `warning_detail` describe the GitHub comment. A warning can be posted, skipped, deferred, failed, or unresolved. Spoon retries temporary failures and waits for GitHub's indicated retry time when rate limited. An unconfirmed post is retried through marker lookup so it cannot produce a second comment.
 
 An unacknowledged queue submission remains eligible for GitHub redelivery under the same delivery ID. When reconciling a comment, Spoon verifies that the hidden marker belongs to its own GitHub App.
+
+`accepted_receipts` counts every receipt Spoon accepted for a delivery, and `duplicate_receipts` counts the repeats. `webhook_delivery_warnings` holds one outcome per advisory type (`default-branch`, `source-unavailable`, `secret-scan`), while `warning_outcome` stays as the webhook worker's summary.
+
+## Secret scanning
+
+Off by default. With `SECRET_SCANNING_ENABLED=true` and a configured GitHub App, the worker scans lines added by open public PRs when they are opened, reopened or pushed to. Drafts and same-repository PRs are included. It posts one comment per PR and edits that comment as findings change.
+
+- It matches known credential formats only and never tests whether one works.
+- Source and matched values stay in memory. PostgreSQL keeps identifiers, status and counts in `secret_scans`, and Redis jobs carry identifiers only.
+- One scan reads at most 500 files and 5 MiB of patches. The comment says when files were skipped, and shows at most 20 findings.
+- A clean scan posts nothing. It also leaves an existing comment unchanged, because resolving advisories is not built yet. A deleted comment is not posted again.
+- Set the switch to `false` and restart the worker to stop. Existing comments stay, and unfinished scans wait in PostgreSQL.
+
+In `secret_scans`, `blocked` means access must change first (private repository, missing grant, suspended App), `failed` means five attempts ran out, and `superseded` means the PR closed or moved to another head. After fixing the cause, push again or reopen the PR to request a new scan. If GitHub rejected the comment itself, first release it with `recover_pr_warning` (below) and the marker `<!-- spoon:potential-secrets -->`.
 
 ## Local verification
 

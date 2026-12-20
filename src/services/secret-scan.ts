@@ -2,8 +2,10 @@ import type pg from "pg";
 import type { SecretScanJob } from "../types/secret-scan.js";
 import { CommentRateLimitError, CommentRejectedError, installationDeadline, recordDeadline } from "./pr-checks.js";
 import type { ScanClient } from "./scan-client.js";
+import { applyAdvisory, planAdvisory, UnconfirmedPostError, type AdvisoryResult } from "./secret-advisory-delivery.js";
 import { closeScan, completeScan, loadPendingScan, lockPullRequest, requestScan, startAttempt, type PendingScan } from "./secret-scan-store.js";
 import { scanPullRequest } from "./secret-scanner.js";
+import { recordDeliveryWarning } from "./store.js";
 
 const MAX_ATTEMPTS = 5;
 
@@ -48,14 +50,18 @@ export async function runSecretScan({ db, apiFor, enabled }: SecretScanDependenc
 
     const attempt = await startAttempt(db, scan);
     const retry = { retry: true, attempt } as const;
-    if (attempt > MAX_ATTEMPTS) {
-        await closeScan(db, scan, "failed", "retry budget exhausted");
-        return { retry: false };
-    }
+
+    // Report under this advisory's own name on the webhook delivery that asked for the scan.
+    const report = async (outcome: string, detail: string) => {
+        if (scan.deliveryId) await recordDeliveryWarning(db, scan.deliveryId, "secret-scan", outcome, detail);
+    };
 
     // Finish a scan that cannot produce a result, unless a newer event asked for it again.
-    const close = async (status: "superseded" | "blocked" | "failed", detail: string): Promise<ScanOutcome> =>
-        await closeScan(db, scan, status, detail) ? { retry: false } : retry;
+    const close = async (status: "superseded" | "blocked" | "failed", detail: string, outcome = status === "superseded" ? "skipped" : "failed"): Promise<ScanOutcome> => {
+        await report(outcome, detail); // first, because a crash after closing would lose it
+        return await closeScan(db, scan, status, detail) ? { retry: false } : retry;
+    };
+    if (attempt > MAX_ATTEMPTS) return close("failed", "retry budget exhausted");
 
     const stop = async (state: Exclude<Eligibility, { kind: "eligible" }>): Promise<ScanOutcome> => {
         if (state.kind === "disabled") return { retry: false };
@@ -79,11 +85,28 @@ export async function runSecretScan({ db, apiFor, enabled }: SecretScanDependenc
         try {
             await client.query("BEGIN");
             await lockPullRequest(client, scan);
-            // The patches describe whatever head was live, so confirm it is still this one.
+            const plan = await planAdvisory(db, api, scan, result);
+            // The patches describe whatever head was live, so confirm it right before any write.
             const after = await checkEligibility(api, scan, enabled);
-            if (after.kind === "eligible") await completeScan(client, scan, result, "scan recorded");
+            let advisory: AdvisoryResult | undefined;
+            let movedTo: string | undefined;
+            if (after.kind === "eligible") {
+                advisory = await applyAdvisory(db, api, scan, plan);
+                if (advisory.outcome !== "failed") {
+                    await report(advisory.outcome, advisory.detail);
+                    await completeScan(client, scan, result, advisory.detail);
+                }
+                // A push during the write may have left an outdated comment, so scan that head next.
+                if (advisory.wrote) {
+                    const live = await api.getPullRequest(scan.repositoryId, scan.number);
+                    if (live.open && live.headSha !== scan.headSha) movedTo = live.headSha;
+                }
+                if (movedTo) await requestScan(client, { ...job, headSha: movedTo }, scan.installationId);
+            }
             await client.query("COMMIT");
-            return after.kind === "eligible" ? { retry: false } : await stop(after);
+            if (after.kind !== "eligible") return await stop(after);
+            if (advisory?.outcome === "failed") return await close("blocked", advisory.detail);
+            return movedTo ? { retry: false, followUp: true } : { retry: false };
         } catch (error) {
             await client.query("ROLLBACK");
             throw error;
@@ -94,7 +117,10 @@ export async function runSecretScan({ db, apiFor, enabled }: SecretScanDependenc
         if (error instanceof CommentRejectedError) return close("blocked", error.message);
         const retryAt = error instanceof CommentRateLimitError ? error.retryAt : undefined;
         if (retryAt) await recordDeadline(db, scan.installationId, retryAt);
-        if (attempt >= MAX_ATTEMPTS) return close("failed", "GitHub or storage stayed unavailable");
+        const unconfirmed = error instanceof UnconfirmedPostError;
+        const detail = unconfirmed ? "advisory post unconfirmed" : retryAt ? "GitHub rate limited the scan" : "GitHub or storage is unavailable";
+        if (attempt >= MAX_ATTEMPTS) return close("failed", `${detail} (retry budget exhausted)`, unconfirmed ? "unresolved" : "failed");
+        await report(unconfirmed ? "unresolved" : "deferred", detail);
         return { ...retry, retryAt };
     }
 }

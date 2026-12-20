@@ -9,10 +9,12 @@ import { migrate } from "../src/db/migrate.js";
 import { createSecretScanQueue } from "../src/queue/secret-scan-queue.js";
 import { createWebhookQueue } from "../src/queue/webhook-queue.js";
 import { createScanClient } from "../src/services/scan-client.js";
+import { SECRET_ADVISORY_MARKER } from "../src/services/secret-advisory.js";
+import { runSecretScan } from "../src/services/secret-scan.js";
 import { createScanDispatcher } from "../src/services/secret-scan-store.js";
 import { createSecretScanWorker } from "../src/workers/secret-scan-worker.js";
 import { createWebhookWorker } from "../src/workers/webhook-worker.js";
-import { fakeGitHub } from "./fixtures/fake-github.js";
+import { fakeGitHub, SCAN_APP_ID } from "./fixtures/fake-github.js";
 import { pullRequestEvent, sign } from "./fixtures/webhook.js";
 
 // This suite drives signed webhooks through real queues and workers against a simulated GitHub.
@@ -60,7 +62,7 @@ describe.skipIf(!up)("signed webhook -> secret scan", () => {
     const dispatcher = createScanDispatcher(pool, queue);
     const apiFor = (installationId: number) => {
       expect(installationId).toBe(INSTALLATION);
-      return createScanClient(github.octokit(), github.octokit(), installationId);
+      return createScanClient(github.octokit(), github.octokit(), installationId, { appId: SCAN_APP_ID, getBotLogin: async () => "spoon[bot]" });
     };
     const hookWorker = createWebhookWorker(pool, env.REDIS_URL, { queueName: webhookQueueName, scans: { enabled: () => enabled, dispatcher } });
     const scanWorker = createSecretScanWorker(pool, env.REDIS_URL, {
@@ -250,6 +252,8 @@ describe.skipIf(!up)("signed webhook -> secret scan", () => {
       await stack.deliver();
       await settled(A, "completed");
       expect(queued).toEqual([{ repositoryId: REPO.id, number: 5, headSha: A }]);
+      expect(github.comments).toHaveLength(1);
+      expect(JSON.stringify(github.comments)).not.toContain(TOKEN);
       const tables = (await pool.query("SELECT table_name FROM information_schema.tables WHERE table_schema = 'public' AND table_type = 'BASE TABLE'")).rows;
       for (const { table_name } of tables) {
         const contents = JSON.stringify((await pool.query(`SELECT * FROM "${table_name}"`)).rows);
@@ -261,5 +265,214 @@ describe.skipIf(!up)("signed webhook -> secret scan", () => {
       output.forEach((spy) => spy.mockRestore());
       await jobs.close();
     }
+  });
+
+  // Read what Spoon recorded about its one comment and about a delivery's scan.
+  const claim = async () => (await pool.query(
+    "SELECT state, comment_id FROM pull_request_warnings WHERE repository_github_id = $1 AND marker = $2", [REPO.id, SECRET_ADVISORY_MARKER])).rows[0];
+  const deliveryOutcome = async (id: string) => (await pool.query(
+    "SELECT outcome FROM webhook_delivery_warnings WHERE delivery_id = $1 AND warning = 'secret-scan'", [id])).rows[0]?.outcome;
+  // Move the PR to a new head with different files, as a push would.
+  const push = async (headSha: string, ...files: Array<[string, ...string[]]>) => {
+    github.head = headSha;
+    github.files = [];
+    for (const [name, ...lines] of files) github.addFile(name, ...lines);
+    return stack.deliver({ action: "synchronize" });
+  };
+
+  describe("publishing one advisory", () => {
+    beforeEach(() => { github.addFile("src/a.ts", SOURCE, TOKEN); });
+
+    it("posts once, then edits the same comment when findings change", async () => {
+      const id = await stack.deliver();
+      await settled(A, "completed");
+      expect(github.comments).toHaveLength(1);
+      expect(github.comments[0].body).toContain("| GitHub token | `src/a.ts` | 2 |");
+      expect(github.comments[0].body).not.toContain(TOKEN);
+      expect(await claim()).toEqual({ state: "posted", comment_id: "9000" });
+      expect(await deliveryOutcome(id)).toBe("posted");
+
+      await push(B, ["src/b.ts", TOKEN]);
+      await settled(B, "completed");
+      await stack.deliver({ action: "synchronize" });
+      expect(github.comments).toHaveLength(1);
+      expect(github.comments[0].body).toContain("`src/b.ts` | 1 |");
+      expect(github.comments[0].body).not.toContain("src/a.ts");
+      expect([github.count("POST"), github.count("PATCH")]).toEqual([1, 1]);
+    });
+
+    it("stays silent for a clean scan and for an incomplete scan with nothing to show", async () => {
+      github.files = [];
+      const id = await stack.deliver();
+      await settled(A, "completed");
+      expect(await deliveryOutcome(id)).toBe("skipped");
+      await push(B);
+      github.moreFiles = true;
+      await settled(B, "completed");
+      expect(github.requests.filter((request) => !request.startsWith("GET"))).toEqual([]);
+    });
+
+    it("discloses an incomplete scan on an existing advisory without resolving it", async () => {
+      await stack.deliver();
+      await settled(A, "completed");
+      github.moreFiles = true;
+      await push(B);
+      await settled(B, "completed");
+      expect(github.comments).toHaveLength(1);
+      expect(github.comments[0].body).toContain("does not mean earlier findings are resolved");
+    });
+
+    it("leaves an existing advisory unchanged after a complete clean scan", async () => {
+      await stack.deliver();
+      await settled(A, "completed");
+      const before = github.comments[0].body;
+      await push(B);
+      await settled(B, "completed");
+      expect(github.comments.map(({ body }) => body)).toEqual([before]);
+    });
+
+    it("never publishes a result whose head moved during the comment lookup", async () => {
+      github.intercept = (request) => {
+        if (!request.startsWith("GET") || !request.endsWith("/comments") || github.head === B) return;
+        github.head = B;
+        github.files = [];
+        github.addFile("src/b.ts", TOKEN);
+      };
+      await stack.deliver();
+      await settled(B, "completed");
+      await settled(A, "superseded");
+      expect(github.comments).toHaveLength(1);
+      expect(github.comments[0].body).toContain("src/b.ts");
+      expect([github.count("POST"), github.count("PATCH")]).toEqual([1, 0]);
+    });
+
+    it("follows up when the head moves while the comment is being posted", async () => {
+      github.afterWrite = () => {
+        if (github.head === B) return;
+        github.head = B;
+        github.files = [];
+        github.addFile("src/b.ts", TOKEN);
+      };
+      await stack.deliver();
+      await settled(B, "completed");
+      expect(github.comments).toHaveLength(1);
+      expect(github.comments[0].body).toContain("src/b.ts");
+    });
+
+    it.each([
+      ["the switch is turned off", () => { enabled = false; }, "pending"],
+      ["write permission is withdrawn", () => { github.permission = "read"; }, "blocked"],
+      ["the repository turns private", () => { github.private = true; }, "blocked"],
+      ["the PR closes", () => { github.open = false; }, "superseded"],
+    ])("writes nothing when %s just before publishing", async (_name, change, status) => {
+      github.intercept = (request) => { if (request.endsWith("/comments")) change(); };
+      await stack.deliver();
+      await vi.waitFor(() => expect(github.count("/comments")).toBeGreaterThan(0), 10_000);
+      await settled(A, status);
+      expect(github.comments).toEqual([]);
+    });
+
+    it("does not adopt or edit a marker that someone else posted", async () => {
+      github.comments.push({ id: 1, body: SECRET_ADVISORY_MARKER, appId: SCAN_APP_ID + 1 });
+      await stack.deliver();
+      await settled(A, "completed");
+      expect(github.comments[0].body).toBe(SECRET_ADVISORY_MARKER);
+      expect(github.comments).toHaveLength(2);
+    });
+
+    it("reconciles a post whose response was lost instead of posting again", async () => {
+      let lost = false;
+      github.afterWrite = () => { if (!lost) { lost = true; throw new Error("connection reset"); } };
+      const id = await stack.deliver();
+      expect((await settled(A, "completed")).attempts).toBe(2);
+      expect(github.count("POST")).toBe(1);
+      expect(await claim()).toEqual({ state: "posted", comment_id: "9000" });
+      expect(await deliveryOutcome(id)).toBe("posted");
+    });
+
+    it("never reposts while it is unknown whether GitHub accepted the first post", async () => {
+      github.intercept = (request) => { if (request.startsWith("POST")) throw new Error("connection reset"); };
+      const id = await stack.deliver();
+      await settled(A, "failed");
+      expect(github.count("POST")).toBe(1);
+      expect((await claim()).state).toBe("sending");
+      expect(await deliveryOutcome(id)).toBe("unresolved");
+      await push(B, ["src/b.ts", TOKEN]);
+      await settled(B, "failed");
+      expect(github.count("POST")).toBe(1);
+    });
+
+    it.each([
+      ["the connection was never made", () => { throw Object.assign(new Error(), { code: "ECONNREFUSED" }); }],
+      ["GitHub rate limited it", () => Response.json({}, { status: 429, headers: { "retry-after": "1" } })],
+    ])("posts again when %s", async (_name, fail) => {
+      github.intercept = (request) => request.startsWith("POST") && github.count("POST") === 1 ? fail() : undefined;
+      await stack.deliver();
+      expect((await settled(A, "completed")).attempts).toBe(2);
+      expect(github.comments).toHaveLength(1);
+      expect(github.count("POST")).toBe(2);
+    });
+
+    it("blocks without retrying when GitHub rejects the comment", async () => {
+      github.intercept = (request) => request.startsWith("POST") ? Response.json({ message: TOKEN }, { status: 403 }) : undefined;
+      const id = await stack.deliver();
+      const row = await settled(A, "blocked");
+      expect(row.detail).toContain("403");
+      expect(row.detail).not.toContain(TOKEN);
+      expect((await claim()).state).toBe("failed");
+      expect(await deliveryOutcome(id)).toBe("failed");
+      await push(B, ["src/b.ts", TOKEN]);
+      await settled(B, "blocked");
+      expect(github.count("POST")).toBe(1);
+    });
+
+    it("retries an edit that failed and applies it once", async () => {
+      await stack.deliver();
+      await settled(A, "completed");
+      github.intercept = (request) => { if (request.startsWith("PATCH") && github.count("PATCH") === 1) throw new Error("reset"); };
+      await push(B, ["src/b.ts", TOKEN]);
+      await settled(B, "completed");
+      expect(github.comments).toHaveLength(1);
+      expect(github.comments[0].body).toContain("src/b.ts");
+      expect(github.count("PATCH")).toBe(2);
+    });
+
+    it("does not recreate an advisory that someone deleted", async () => {
+      await stack.deliver();
+      await settled(A, "completed");
+      github.comments = [];
+      const id = await push(B, ["src/b.ts", TOKEN]);
+      await settled(B, "completed");
+      expect(github.comments).toEqual([]);
+      expect(await deliveryOutcome(id)).toBe("skipped");
+    });
+
+    it("posts one comment when two workers run the same scan at once", async () => {
+      // Hold both runs at the patch read so they reach the publishing lock together.
+      enqueueFails = true;
+      await stack.close();
+      stack = await start(60_000);
+      await stack.deliver();
+      let waiting = 0;
+      let release!: () => void;
+      const both = new Promise<void>((resolve) => { release = resolve; });
+      github.intercept = async (request) => { if (request.endsWith("/files")) { if (++waiting === 2) release(); await both; } };
+      const run = () => runSecretScan({
+        db: pool, enabled: () => true,
+        apiFor: () => createScanClient(github.octokit(), github.octokit(), INSTALLATION, { appId: SCAN_APP_ID, getBotLogin: async () => "spoon[bot]" }),
+      }, { repositoryId: REPO.id, number: 5, headSha: A });
+      expect(await Promise.all([run(), run()])).toEqual([{ retry: false }, { retry: false }]);
+      expect(github.comments).toHaveLength(1);
+      expect(github.count("POST")).toBe(1);
+    });
+  });
+
+  it("keeps the legacy warning outcome separate from its own", async () => {
+    github.addFile("src/a.ts", TOKEN);
+    const id = await stack.deliver({ headRef: "main" });
+    await settled(A, "completed");
+    const { rows } = await pool.query("SELECT warning_outcome FROM webhook_deliveries WHERE delivery_id = $1", [id]);
+    expect(rows[0].warning_outcome).toBe("skipped"); // the legacy column still describes the webhook worker only
+    expect(await deliveryOutcome(id)).toBe("posted");
   });
 });

@@ -1,7 +1,7 @@
 import { readFileSync } from "node:fs";
 import { Octokit } from "@octokit/rest";
 import { createAppAuth } from "@octokit/auth-app";
-import { CommentUnsentError, CommentRateLimitError, CommentRejectedError, type PrCommentApi } from "./pr-checks.js";
+import { CommentUnsentError, CommentRateLimitError, CommentRejectedError, type AdvisoryCommentApi, type PrCommentApi } from "./pr-checks.js";
 
 export function readPrivateKey(path: string): string {
     try {
@@ -21,6 +21,18 @@ export function createAppOctokit(appId: number, privateKey: string): Octokit {
     });
 }
 
+// Installation-token comments can identify the App by its bot account alone.
+export function createBotLoginLookup(app: Octokit): () => Promise<string> {
+    let botLogin: string | undefined;
+    return async () => {
+        if (botLogin) return botLogin;
+        const { data } = await app.rest.apps.getAuthenticated();
+        if (!data?.slug) throw new Error("GitHub App slug unavailable");
+        botLogin = `${data.slug}[bot]`;
+        return botLogin;
+    };
+}
+
 export function createInstallationCommentApis(
     appId: number,
     privateKey: string
@@ -28,15 +40,7 @@ export function createInstallationCommentApis(
     // Reuse installation authentication while keeping Octokit behind the comment API.
     const clients = new Map<number, PrCommentApi>();
     const app = createAppOctokit(appId, privateKey);
-    let botLogin: string | undefined;
-    // Installation-token comments can identify the App by its bot account alone.
-    const getBotLogin = async () => {
-        if (botLogin) return botLogin;
-        const { data } = await app.rest.apps.getAuthenticated();
-        if (!data?.slug) throw new Error("GitHub App slug unavailable");
-        botLogin = `${data.slug}[bot]`;
-        return botLogin;
-    };
+    const getBotLogin = createBotLoginLookup(app);
     return (installationId) => {
         let client = clients.get(installationId);
         if (!client) {
@@ -50,9 +54,9 @@ export function createInstallationCommentApis(
     };
 }
 
-export function createPrCommentApi(octokit: Octokit, appId: number, getBotLogin: () => Promise<string>): PrCommentApi {
-    return {
-        async hasComment(repositoryId, number, marker) {
+export function createPrCommentApi(octokit: Octokit, appId: number, getBotLogin: () => Promise<string>): PrCommentApi & AdvisoryCommentApi {
+    const api: AdvisoryCommentApi = {
+        async findComment(repositoryId, number, marker) {
             // A marker only confirms an earlier post when GitHub attributes it to this App.
             const route = "/repositories/{repositoryId}/issues/{number}/comments";
             try {
@@ -65,11 +69,12 @@ export function createPrCommentApi(octokit: Octokit, appId: number, getBotLogin:
                     for (const comment of data) {
                         if (!comment.body?.includes(marker)) continue;
                         const authorApp = comment.performed_via_github_app;
-                        if (authorApp?.id === appId) return true;
+                        const own = { id: comment.id, body: comment.body };
+                        if (authorApp?.id === appId) return own;
                         if (!authorApp && comment.user?.type === "Bot"
-                            && comment.user.login.toLowerCase() === (await getBotLogin()).toLowerCase()) return true;
+                            && comment.user.login.toLowerCase() === (await getBotLogin()).toLowerCase()) return own;
                     }
-                    if (!headers.link?.includes('rel="next"')) return false;
+                    if (!headers.link?.includes('rel="next"')) return null;
                 }
             } catch (error) {
                 throwCommentError(error);
@@ -77,14 +82,25 @@ export function createPrCommentApi(octokit: Octokit, appId: number, getBotLogin:
         },
         async createComment(repositoryId, number, body) {
             try {
-                await octokit.request("POST /repositories/{repositoryId}/issues/{number}/comments", {
+                const { data } = await octokit.request("POST /repositories/{repositoryId}/issues/{number}/comments", {
                     repositoryId, number, body, request: { redirect: "error", signal: AbortSignal.timeout(10_000) },
+                });
+                return data?.id;
+            } catch (error) {
+                throwCommentError(error);
+            }
+        },
+        async updateComment(repositoryId, commentId, body) {
+            try {
+                await octokit.request("PATCH /repositories/{repositoryId}/issues/comments/{commentId}", {
+                    repositoryId, commentId, body, request: { redirect: "error", signal: AbortSignal.timeout(10_000) },
                 });
             } catch (error) {
                 throwCommentError(error);
             }
-        }
+        },
     };
+    return { ...api, hasComment: async (...args) => await api.findComment(...args) !== null };
 }
 
 // GitHub uses Retry-After for secondary limits and an epoch reset time for exhausted quotas.
