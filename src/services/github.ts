@@ -249,6 +249,8 @@ export function createPullRequestReader(octokit: Octokit): PullRequestReader {
             }
             // An empty or deletion-only listing names no head, so at least its size must match the PR.
             if (!headConfirmed && !result.moreFiles && listed !== live.changedFiles) throw wrongHead();
+            // A listing shorter than the PR's own count leaves files that Spoon never saw.
+            if (listed < live.changedFiles) result.moreFiles = true;
             return result;
         },
     };

@@ -191,6 +191,11 @@ describe("listPatches", () => {
     expect((await createPullRequestReader(octokit).listPatches(42, 7, live())).skippedFiles).toBe(1);
   });
 
+  it("reports unknown coverage when the listing ends before the PR's own file count", async () => {
+    const octokit = fakeOctokit(() => ({ body: [file()] }));
+    expect(await createPullRequestReader(octokit).listPatches(42, 7, live(3))).toMatchObject({ moreFiles: true });
+  });
+
   it("rejects a listing that cannot belong to the live head", async () => {
     const removed = file({ status: "removed", contents_url: "https://api.github.com/repos/o/r/contents/a.ts?ref=base" });
     const list = (body: unknown[], changedFiles: number) =>

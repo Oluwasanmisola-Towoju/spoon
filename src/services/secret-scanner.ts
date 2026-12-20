@@ -93,8 +93,9 @@ export function scanPatch(path: string, patch: string): PatchScan {
         if (added) {
             addedLines += 1;
             const content = text.slice(1);
-            for (const { kind, pattern } of RULES) {
-                if (pattern.test(content)) findings.push({ path, line: newLine, kind });
+            for (const { kind, loose, pattern } of RULES) {
+                // The loose check is much faster, so it rules out ordinary lines first.
+                if (loose.test(content) && pattern.test(content)) findings.push({ path, line: newLine, kind });
             }
         }
         // Removed lines do not exist in the new file, so only other lines advance its position.

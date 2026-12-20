@@ -34,7 +34,7 @@ describe("renderSecretAdvisory", () => {
   it("says when the number of unread files is unknown", () => {
     const body = render([finding()], { skippedFiles: 2, moreFiles: true, complete: false });
     expect(body).toContain("2 changed files could not be fully examined");
-    expect(body).toMatch(/more files than Spoon reads/i);
+    expect(body).toMatch(/more files than Spoon could read/i);
   });
 
   it("never calls an incomplete scan without findings clean", () => {
