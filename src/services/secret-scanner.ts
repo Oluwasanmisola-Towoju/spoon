@@ -15,36 +15,74 @@ const RULES: { kind: string; pattern: RegExp }[] = [
     { kind: "Google API key", pattern: /\bAIza[0-9A-Za-z_-]{35}\b/ },
 ];
 
-const HUNK_HEADER = /^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@/;
+// The result says whether every line the patch promised was actually examined.
+export interface PatchScan {
+    findings: SecretFinding[];
+    addedLines: number;
+    complete: boolean;
+}
 
-export function scanPatch(path: string, patch: string): SecretFinding[] {
+// Captures the old count, new start and new count, capped at nine digits to stay exact.
+const HUNK_HEADER = /^@@ -\d{1,9}(?:,(\d{1,9}))? \+(\d{1,9})(?:,(\d{1,9}))? @@/;
+
+export function scanPatch(path: string, patch: string): PatchScan {
     const findings: SecretFinding[] = [];
-    let newLine = 0
+    let addedLines = 0;
+    let newLine = 0;
+    let oldLeft = 0; // old-file lines the current hunk still owes us
+    let newLeft = 0; // new-file lines the current hunk still owes us
+    let trusted = false; // false until a valid header tells us where we are
+    let complete = patch.startsWith("@@ ");
 
-    for (const text of patch.split("\n")) {
-        const hunk = HUNK_HEADER.exec(text);
-        if (hunk) {
-            // a new hunk resets our position in the new file
-            newLine =Number(hunk[1]);
+    // Drop one trailing newline because it ends the last line and does not start another.
+    for (const text of patch.replace(/\n$/, "").split("\n")) {
+        if (text.startsWith("@@")) {
+            const hunk = HUNK_HEADER.exec(text);
+            // Arriving here while lines are still owed means the previous hunk was cut off.
+            if (oldLeft > 0 || newLeft > 0) complete = false;
+            oldLeft = hunk ? Number(hunk[1] ?? 1) : 0;
+            newLine = hunk ? Number(hunk[2]) : 0;
+            newLeft = hunk ? Number(hunk[3] ?? 1) : 0;
+            // New-file lines start at one, so line zero is only valid for a pure deletion.
+            trusted = hunk !== null && (newLine > 0 || newLeft === 0);
+            if (!trusted) complete = false;
             continue;
         }
 
-        if (text.startsWith("+")) {
+        // "\ No newline at end of file" is a note about the previous line, not a line.
+        if (text.startsWith("\\")) continue;
+
+        const added = text.startsWith("+");
+        const removed = text.startsWith("-");
+        const context = text.startsWith(" ") || text === "";
+        const expected = added ? newLeft > 0
+            : removed ? oldLeft > 0
+            : context && oldLeft > 0 && newLeft > 0;
+
+        // An unexpected line makes our position unreliable, so skip ahead to the next header.
+        if (!trusted || !expected) {
+            trusted = false;
+            complete = false;
+            oldLeft = newLeft = 0;
+            continue;
+        }
+
+        if (added) {
+            addedLines += 1;
             const content = text.slice(1);
             for (const rule of RULES) {
-                if (rule.pattern.test(content)) { 
-                    findings.push({ path, line: newLine, kind: rule.kind });
-                }
+                if (rule.pattern.test(content)) findings.push({ path, line: newLine, kind: rule.kind });
             }
+        }
+        // Removed lines do not exist in the new file, so only other lines advance its position.
+        if (!removed) {
             newLine += 1;
+            newLeft -= 1;
         }
-        else if (text.startsWith("-") || text.startsWith("\\")) {
-            // a removed line or the no newline at end of file... counter stays the same
-        }
-        else {
-            newLine += 1;
-        }
+        if (!added) oldLeft -= 1;
     }
 
-    return findings;
+    // Lines still owed at the end mean the patch was truncated.
+    if (oldLeft > 0 || newLeft > 0) complete = false;
+    return { findings, addedLines, complete };
 }
