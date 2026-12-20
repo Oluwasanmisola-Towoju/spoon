@@ -377,6 +377,28 @@ describe.skipIf(!up)("queue -> worker -> database", () => {
     }
   });
 
+  it("turns three receipts of one delivery into one processed delivery, one comment and two duplicates", async () => {
+    const posted: string[] = [];
+    commentApi = () => ({
+      hasComment: async () => posted.length > 0,
+      async createComment(_repositoryId, _number, body) { posted.push(body); },
+    });
+    const app = await buildApp({ webhookSecret: secret, enqueueWebHook: queue.add });
+    try {
+      const pr = appPullRequest({ prId: 7300009, number: 9 });
+      const { id } = await deliver(app, "pull_request", pr);
+      const processed = await waitForWarning(id, "posted");
+      await Promise.all([deliver(app, "pull_request", pr, id), deliver(app, "pull_request", pr, id)]);
+      const row = await storedDelivery(id);
+      expect(row).toMatchObject({ duplicate_receipts: 2, warning_outcome: "posted", outcome: "stored pull request" });
+      expect(row.processed_at).toEqual(processed.processed_at);
+      expect(posted).toHaveLength(1);
+    } finally {
+      commentApi = undefined;
+      await app.close();
+    }
+  });
+
   it("records an unconfirmed post and reconciles a lost response without posting again", async () => {
     let visible = false;
     const posted: string[] = [];

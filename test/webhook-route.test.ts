@@ -158,6 +158,52 @@ describe("POST /webhooks/github", () => {
     await app.close();
   });
 
+  // Read the receipt counters an operator would see for one delivery.
+  const receipts = async (id: string) => (await pool.query(
+    "SELECT accepted_receipts, duplicate_receipts FROM webhook_deliveries WHERE delivery_id = $1", [id])).rows[0];
+
+  it("counts every accepted receipt, including simultaneous ones", async () => {
+    // Hold the queue until all three requests have passed the duplicate check.
+    let waiting = 0;
+    let release!: () => void;
+    const allWaiting = new Promise<void>((resolve) => { release = resolve; });
+    const { appPromise } = setup({ enqueue: async () => { if (++waiting === 3) release(); await allWaiting; } });
+    const app = await appPromise;
+    const responses = await Promise.all([1, 2, 3].map(() => app.inject(request({ id: "route-test-count" }))));
+    expect(responses.map((r) => r.statusCode)).toEqual([202, 202, 202]);
+    expect(await receipts("route-test-count")).toEqual({ accepted_receipts: 3, duplicate_receipts: 2 });
+    expect((await app.inject(request({ id: "route-test-count" }))).json()).toEqual({ status: "duplicate" });
+    expect(await receipts("route-test-count")).toEqual({ accepted_receipts: 4, duplicate_receipts: 3 });
+    await app.close();
+  });
+
+  it("does not count a receipt that Redis never acknowledged", async () => {
+    let redisUp = false;
+    const { appPromise } = setup({ enqueue: async () => { if (!redisUp) throw new Error("redis is down"); } });
+    const app = await appPromise;
+    expect((await app.inject(request({ id: "route-test-unacked" }))).statusCode).toBe(500);
+    expect(await receipts("route-test-unacked")).toEqual({ accepted_receipts: 0, duplicate_receipts: 0 });
+    redisUp = true;
+    expect((await app.inject(request({ id: "route-test-unacked" }))).statusCode).toBe(202);
+    expect((await app.inject(request({ id: "route-test-unacked" }))).statusCode).toBe(200);
+    expect(await receipts("route-test-unacked")).toEqual({ accepted_receipts: 2, duplicate_receipts: 1 });
+    await app.close();
+  });
+
+  it("counts repeat private-repository receipts without queueing them", async () => {
+    const { appPromise, queued } = setup();
+    const app = await appPromise;
+    const body = { repository: { id: 7400203, private: true } };
+    try {
+      for (let i = 0; i < 3; i++) await app.inject(request({ id: "route-test-private", event: "repository", body }));
+      expect(await receipts("route-test-private")).toEqual({ accepted_receipts: 3, duplicate_receipts: 2 });
+      expect(queued).toHaveLength(0);
+    } finally {
+      await app.close();
+      await pool.query("DELETE FROM repository_widget_visibility WHERE repository_github_id = 7400203");
+    }
+  });
+
   it("rejects bad JSON and missing headers with 400", async () => {
     const { appPromise } = setup();
     const app = await appPromise;

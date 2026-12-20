@@ -21,6 +21,12 @@ const webhookRoutes: FastifyPluginAsync<WebhookRouteOptions> = async (app, { sec
     done(null, body);
   });
 
+  // Incrementing inside one UPDATE keeps simultaneous receipts from losing a count.
+  const acceptReceipt = (deliveryId: string) => app.db.query(
+    `UPDATE webhook_deliveries SET accepted_receipts = accepted_receipts + 1,
+     queued_at = COALESCE(queued_at, now()) WHERE delivery_id = $1`, [deliveryId]
+  );
+
   app.post("/webhooks/github", { bodyLimit: BODY_LIMIT }, async (request, reply) => {
     // FAIL CLOSED: with no secret configured we cannot verify anything, so we
     // refuse everything rather than accept unverified requests.
@@ -76,16 +82,17 @@ const webhookRoutes: FastifyPluginAsync<WebhookRouteOptions> = async (app, { sec
     // No queue consumer is needed to make a private widget inaccessible.
     if (privateRepositorySchema.safeParse(payload).success) {
       await processWebhook(app.db, { deliveryId, event, payload });
+      await acceptReceipt(deliveryId);
       return accepted.rowCount ? reply.send({ status: "duplicate" }) : reply.status(202).send({ status: "processed" });
     }
-    if (accepted.rowCount) return reply.status(200).send({ status: "duplicate" });
+    if (accepted.rowCount) {
+      await acceptReceipt(deliveryId);
+      return reply.status(200).send({ status: "duplicate" });
+    }
 
     // Persist the acknowledgement only after Redis has confirmed enqueueing.
     await app.enqueueWebhook({ deliveryId, event, payload });
-    await app.db.query(
-      "UPDATE webhook_deliveries SET queued_at = now() WHERE delivery_id = $1 AND queued_at IS NULL",
-      [deliveryId]
-    );
+    await acceptReceipt(deliveryId);
 
     // 202 Accepted: "received, will be processed later". GitHub only waits
     // 10 seconds for an answer, which is exactly why work happens in a queue.
