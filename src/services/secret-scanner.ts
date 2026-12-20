@@ -9,16 +9,19 @@ export interface SecretFinding {
 
 // Match only documented provider formats, and refuse to start or stop in the middle of a longer token.
 const rule = (kind: string, format: RegExp) => ({
-    kind, pattern: new RegExp(`(?<![A-Za-z0-9_-])(?:${format.source})(?![A-Za-z0-9_-])`),
+    kind, loose: format, pattern: new RegExp(`(?<![A-Za-z0-9_-])(?:${format.source})(?![A-Za-z0-9_-])`),
 });
 
-const RULES: { kind: string; pattern: RegExp }[] = [
+// PEM headers carry their own dashes, so the token boundaries above would reject them.
+const pem = (format: RegExp) => ({ kind: "private key", loose: format, pattern: format });
+
+const RULES: { kind: string; loose: RegExp; pattern: RegExp }[] = [
     // Covers classic tokens, fine-grained tokens, and the long JWT form of installation tokens.
     rule("GitHub token", /gh[pousr]_[A-Za-z0-9]{36,255}|github_pat_[A-Za-z0-9_]{50,255}|ghs_(?:\d+_)?eyJ[\w-]+\.[\w-]+\.[\w-]+/),
     // AWS key IDs use the base32 alphabet, so the digits 0, 1, 8 and 9 never appear.
     rule("AWS access key ID", /(?:AKIA|ASIA)[A-Z2-7]{16}/),
     // The PEM header alone is enough, because the key body follows on later lines.
-    { kind: "private key", pattern: /-----BEGIN (?:(?:RSA|EC|DSA|OPENSSH|ENCRYPTED) )?PRIVATE KEY-----|-----BEGIN PGP PRIVATE KEY BLOCK-----/ },
+    pem(/-----BEGIN (?:(?:RSA|EC|DSA|OPENSSH|ENCRYPTED) )?PRIVATE KEY-----|-----BEGIN PGP PRIVATE KEY BLOCK-----/),
     // Real Slack tokens carry numeric IDs after the prefix, which placeholders lack.
     rule("Slack token", /xox[abprs]-(?:\d{1,20}-){1,4}[A-Za-z0-9]{16,255}|xapp-\d-[A-Z0-9]{8,20}-\d{8,20}-[A-Za-z0-9]{32,255}/),
     rule("Stripe live key", /[sr]k_live_[A-Za-z0-9]{24,255}/),
@@ -29,6 +32,11 @@ const RULES: { kind: string; pattern: RegExp }[] = [
     // Every OpenAI key contains this fixed marker, which separates it from other "sk-" strings.
     rule("OpenAI API key", /sk-(?:proj-|svcacct-|admin-)?[A-Za-z0-9_-]{20,200}T3BlbkFJ[A-Za-z0-9_-]{20,200}/),
 ];
+
+// Looser than scanning: hides a file name even when a credential is glued to other characters.
+export function resemblesCredential(text: string): boolean {
+    return RULES.some(({ loose }) => loose.test(text));
+}
 
 // The result says whether every line the patch promised was actually examined.
 export interface PatchScan {
