@@ -2,8 +2,7 @@
 import { describe, expect, it } from "vitest";
 import { scanPatch, scanPullRequest } from "../src/services/secret-scanner.js";
 
-// Fake credentials assembled at runtime from pieces. Written out whole in the
-// source, they would trip GitHub's own secret scanning when you push.
+// Assembled from pieces at runtime, because whole fakes would trip GitHub's push protection.
 const GITHUB_TOKEN = "gh" + "p_" + "a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6q7R8";
 const AWS_KEY = "AK" + "IA" + "ABCDEFGHIJKLMNOP";
 const PRIVATE_KEY_HEADER = "-----BEGIN " + "RSA PRIVATE KEY-----";
@@ -142,6 +141,14 @@ describe("credential rules", () => {
     expect(scanLine(`const value = "${secret}";`)).toEqual([kind]);
     const result = JSON.stringify(scanPatch("x.ts", `@@ -0,0 +1 @@\n+${secret}`));
     expect(result).not.toContain(secret.slice(0, 12));
+  });
+
+  it.each([
+    ["an escaped newline", "\\n"],
+    ["an escaped tab", "\\t"],
+    ["a percent-encoded character", "token%3D"],
+  ])("detects a token right after %s", (_name, before) => {
+    expect(scanLine(`"${before}${GITHUB_TOKEN}"`)).toEqual(["GitHub token"]);
   });
 
   it.each([

@@ -43,7 +43,7 @@ function shutdown(signal: string) {
     if (shuttingDown) return;
     shuttingDown = true;
     console.log(`[worker] ${signal} received, finishing current jobs`);
-    // Close the pool even if BullMQ cannot shut down cleanly.
+    // Stop webhooks, then scans, then the pool, even if an earlier step fails.
     void close().finally(() => scanning?.close()).finally(() => db.end()).then(
         () => process.exit(0),
         () => {

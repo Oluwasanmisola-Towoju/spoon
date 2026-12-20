@@ -2,6 +2,7 @@ import type pg from "pg";
 import { z } from "zod";
 import type { SecretScanQueue } from "../queue/secret-scan-queue.js";
 import type { SecretScanJob } from "../types/secret-scan.js";
+import { SECRET_ADVISORY_MARKER } from "./secret-advisory.js";
 import type { PullRequestScan } from "./secret-scanner.js";
 import type { Queryable } from "./store.js";
 
@@ -32,7 +33,7 @@ export async function requestScanForEvent(client: pg.PoolClient, payload: unknow
     await requestScan(client, { repositoryId: pr.base.repo.id, number: pr.number, headSha: pr.head.sha }, installation.id, deliveryId);
 }
 
-// Create a scan, or reopen a finished one only when its result no longer describes the PR.
+// Create a scan, or ask again when its result is missing, outdated, or may be overtaken by this event.
 export async function requestScan(db: Queryable, scan: SecretScanJob, installationId: number, deliveryId?: string): Promise<void> {
     await db.query(
         `INSERT INTO secret_scans (repository_github_id, pull_request_number, head_sha, installation_id, delivery_id)
@@ -42,9 +43,12 @@ export async function requestScan(db: Queryable, scan: SecretScanJob, installati
            delivery_id = COALESCE(EXCLUDED.delivery_id, secret_scans.delivery_id), detail = NULL, requested_at = now(), finished_at = NULL
          WHERE secret_scans.status IN ('superseded', 'blocked', 'failed')
             OR (secret_scans.status = 'pending' AND secret_scans.attempts > 0 AND EXCLUDED.delivery_id IS NOT NULL)
-            OR (secret_scans.status = 'completed' AND NOT EXISTS (SELECT FROM secret_scan_pull_requests latest
-                WHERE latest.repository_github_id = $1 AND latest.pull_request_number = $2 AND latest.scanned_head_sha = $3))`,
-        [scan.repositoryId, scan.number, scan.headSha, installationId, deliveryId ?? null],
+            OR (secret_scans.status = 'completed' AND (
+                NOT EXISTS (SELECT FROM secret_scan_pull_requests latest WHERE latest.repository_github_id = $1
+                    AND latest.pull_request_number = $2 AND latest.scanned_head_sha = $3)
+                OR EXISTS (SELECT FROM pull_request_warnings advisory WHERE advisory.repository_github_id = $1
+                    AND advisory.pull_request_number = $2 AND advisory.marker = $6 AND advisory.updating)))`,
+        [scan.repositoryId, scan.number, scan.headSha, installationId, deliveryId ?? null, SECRET_ADVISORY_MARKER],
     );
 }
 
@@ -86,7 +90,7 @@ export async function lockPullRequest(client: pg.PoolClient, scan: SecretScanJob
         WHERE repository_github_id = $1 AND pull_request_number = $2 FOR UPDATE`, [scan.repositoryId, scan.number]);
 }
 
-// Store counts only, and remember this head as the PR's latest scanned state.
+// Store counts only. The caller has confirmed that this head is still live.
 export async function completeScan(client: pg.PoolClient, scan: PendingScan, result: PullRequestScan, detail: string): Promise<void> {
     await client.query(
         `UPDATE secret_scans SET status = 'completed', finding_count = $4, skipped_files = $5, more_files = $6,
@@ -94,8 +98,12 @@ export async function completeScan(client: pg.PoolClient, scan: PendingScan, res
          WHERE repository_github_id = $1 AND pull_request_number = $2 AND head_sha = $3`,
         [...keyOf(scan), result.findings.length, result.skippedFiles, result.moreFiles, result.complete, detail],
     );
+
+    // Remember this head as the latest result, and that the comment now matches it.
     await client.query(`UPDATE secret_scan_pull_requests SET scanned_head_sha = $3
         WHERE repository_github_id = $1 AND pull_request_number = $2`, keyOf(scan));
+    await client.query(`UPDATE pull_request_warnings SET updating = FALSE
+        WHERE repository_github_id = $1 AND pull_request_number = $2 AND marker = $3`, [scan.repositoryId, scan.number, SECRET_ADVISORY_MARKER]);
 }
 
 export interface ScanDispatcher {
@@ -106,6 +114,7 @@ export interface ScanDispatcher {
 // Moves pending rows from PostgreSQL to the queue. Queueing the same scan twice is harmless.
 export function createScanDispatcher(db: Queryable, queue: SecretScanQueue): ScanDispatcher {
     const enqueue = async (deliveryId: string | null) => {
+        // Oldest first, in batches, so a long outage cannot flood one recovery pass.
         const { rows } = await db.query<{ repository_github_id: string; pull_request_number: number; head_sha: string }>(
             `SELECT repository_github_id, pull_request_number, head_sha FROM secret_scans
              WHERE status = 'pending' AND ($1::text IS NULL OR delivery_id = $1) ORDER BY requested_at LIMIT 500`, [deliveryId],

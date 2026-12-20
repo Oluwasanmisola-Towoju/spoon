@@ -447,6 +447,69 @@ describe.skipIf(!up)("signed webhook -> secret scan", () => {
       expect(await deliveryOutcome(id)).toBe("skipped");
     });
 
+    it("corrects the comment when an edit's response is lost and the branch returns to its old head", async () => {
+      await stack.deliver();
+      await settled(A, "completed");
+      const filesForA = github.files;
+      github.afterWrite = () => {
+        github.afterWrite = undefined;
+        github.head = A;
+        github.files = filesForA;
+        throw new Error("connection reset");
+      };
+      await push(B, ["src/b.ts", TOKEN]);
+      await settled(B, "superseded");
+      await vi.waitFor(() => expect(github.comments[0].body).toContain("src/a.ts"), 10_000);
+      expect(github.comments).toHaveLength(1);
+    });
+
+    it("rejects patches that belong to a different head than the one being scanned", async () => {
+      // GitHub's file list describes another head once, while the PR itself still reports this one.
+      const filesForA = github.files;
+      github.files = [];
+      github.addFile("src/clean.ts", "ok");
+      github.filesHead = B;
+      github.intercept = (request) => {
+        if (!request.endsWith("/files") || github.count("/files") < 2) return;
+        github.files = filesForA;
+        github.filesHead = undefined;
+      };
+      await stack.deliver();
+      expect(await settled(A, "completed")).toMatchObject({ finding_count: 1, attempts: 2 });
+    });
+
+    it("scans a head once even when another event for it arrives during the scan", async () => {
+      let arrived = false;
+      github.intercept = async (request) => {
+        if (!request.endsWith("/files") || arrived) return;
+        arrived = true;
+        await stack.deliver({ action: "synchronize" });
+      };
+      await stack.deliver();
+      await settled(A, "completed");
+      expect(github.count("/files")).toBe(1);
+      expect(github.comments).toHaveLength(1);
+    });
+
+    it("survives losing its database connection while publishing", async () => {
+      const uncaught: unknown[] = [];
+      const onUncaught = (error: unknown) => void uncaught.push(error);
+      process.on("uncaughtException", onUncaught);
+      github.intercept = async (request) => {
+        if (!request.startsWith("GET") || !request.endsWith("/comments") || github.count("/comments") > 1) return;
+        await pool.query(`SELECT pg_terminate_backend(pid) FROM pg_stat_activity
+          WHERE state = 'idle in transaction' AND query LIKE '%secret_scan_pull_requests%FOR UPDATE%'`);
+      };
+      try {
+        await stack.deliver();
+        expect((await settled(A, "completed")).attempts).toBe(2);
+        expect(github.comments).toHaveLength(1);
+        expect(uncaught).toEqual([]);
+      } finally {
+        process.off("uncaughtException", onUncaught);
+      }
+    });
+
     it("posts one comment when two workers run the same scan at once", async () => {
       // Hold both runs at the patch read so they reach the publishing lock together.
       enqueueFails = true;
@@ -461,7 +524,9 @@ describe.skipIf(!up)("signed webhook -> secret scan", () => {
         db: pool, enabled: () => true,
         apiFor: () => createScanClient(github.octokit(), github.octokit(), INSTALLATION, { appId: SCAN_APP_ID, getBotLogin: async () => "spoon[bot]" }),
       }, { repositoryId: REPO.id, number: 5, headSha: A });
-      expect(await Promise.all([run(), run()])).toEqual([{ retry: false }, { retry: false }]);
+      await Promise.all([run(), run()]);
+      expect(await run()).toEqual({ retry: false }); // nothing is left to do afterwards
+      expect((await scan(A)).status).toBe("completed");
       expect(github.comments).toHaveLength(1);
       expect(github.count("POST")).toBe(1);
     });

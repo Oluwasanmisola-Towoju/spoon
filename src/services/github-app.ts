@@ -100,6 +100,7 @@ export function createPrCommentApi(octokit: Octokit, appId: number, getBotLogin:
             }
         },
     };
+    // The older advisories only ask whether their comment exists.
     return { ...api, hasComment: async (...args) => await api.findComment(...args) !== null };
 }
 

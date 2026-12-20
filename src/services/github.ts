@@ -180,12 +180,15 @@ const filesSchema = z.array(z.object({
     filename: z.string(),
     status: z.string(),
     additions: z.number().int(),
+    changes: z.number().int(),
+    contents_url: z.url(), // ends in "?ref=<commit>", naming the head this listing describes
     patch: z.string().optional(),
 }));
 
 const livePullRequestSchema = z.object({
     state: z.string(),
     head: z.object({ sha: z.string() }),
+    changed_files: z.number().int(),
     base: z.object({ repo: z.object({ private: z.boolean() }) }),
 });
 
@@ -207,20 +210,29 @@ export function createPullRequestReader(octokit: Octokit): PullRequestReader {
         async getPullRequest(repositoryId, number) {
             const { data } = await get("/repositories/{repositoryId}/pulls/{number}", { repositoryId, number });
             const pr = parseResponse(livePullRequestSchema, data);
-            return { open: pr.state === "open", headSha: pr.head.sha, private: pr.base.repo.private };
+            return { open: pr.state === "open", headSha: pr.head.sha, changedFiles: pr.changed_files, private: pr.base.repo.private };
         },
 
-        async listPatches(repositoryId, number) {
+        async listPatches(repositoryId, number, live) {
             const result: PullRequestPatches = { files: [], skippedFiles: 0, moreFiles: false };
+            const wrongHead = () => new Error("GitHub listed files for a different head");
             let bytesLeft = MAX_PATCH_BYTES;
+            let listed = 0;
+            let headConfirmed = false;
 
             for (let page = 1; page <= MAX_PATCH_PAGES; page++) {
                 const { data, headers } = await get("/repositories/{repositoryId}/pulls/{number}/files", {
                     repositoryId, number, per_page: PER_PAGE, page,
                 });
                 for (const file of parseResponse(filesSchema, data)) {
-                    // Removed and unchanged files cannot add a line, so they leave no gap.
+                    listed += 1;
+                    // Files without added lines leave no gap, here and for pure renames below.
                     if (file.status === "removed" || file.status === "unchanged") continue;
+
+                    // The branch can move mid-read, and patches from another head must not count for this one.
+                    if (new URL(file.contents_url).searchParams.get("ref") !== live.headSha) throw wrongHead();
+                    headConfirmed = true;
+                    if (file.status === "renamed" && file.patch === undefined && file.changes === 0) continue;
 
                     // GitHub omits patches for binary and oversized files without saying which applies.
                     const size = Buffer.byteLength(file.patch ?? "");
@@ -231,9 +243,12 @@ export function createPullRequestReader(octokit: Octokit): PullRequestReader {
                     bytesLeft -= size;
                     result.files.push({ path: file.filename, additions: file.additions, patch: file.patch });
                 }
+                // GitHub announces a further page in the Link header.
                 result.moreFiles = /rel="next"/.test(headers.link ?? "");
                 if (!result.moreFiles) break;
             }
+            // An empty or deletion-only listing names no head, so at least its size must match the PR.
+            if (!headConfirmed && !result.moreFiles && listed !== live.changedFiles) throw wrongHead();
             return result;
         },
     };

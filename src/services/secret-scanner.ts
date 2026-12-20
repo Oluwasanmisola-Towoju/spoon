@@ -1,15 +1,15 @@
 import type { PullRequestPatches } from "../types/github.js";
 
-// Finds potential credentials that a PR adds, and never returns the matched value.
+// Where a potential credential is and what it looks like, but never its value.
 export interface SecretFinding {
     path: string;
     line: number;
     kind: string;
 }
 
-// Match only documented provider formats, and refuse to start or stop in the middle of a longer token.
+// Refuse matches inside a longer word, but allow one right after an escape such as \n or %3D.
 const rule = (kind: string, format: RegExp) => ({
-    kind, loose: format, pattern: new RegExp(`(?<![A-Za-z0-9_-])(?:${format.source})(?![A-Za-z0-9_-])`),
+    kind, loose: format, pattern: new RegExp(`(?:(?<![A-Za-z0-9_-])|(?<=\\\\[nrt]|%[0-9A-Fa-f]{2}))(?:${format.source})(?![A-Za-z0-9_-])`),
 });
 
 // PEM headers carry their own dashes, so the token boundaries above would reject them.

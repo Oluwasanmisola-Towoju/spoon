@@ -14,6 +14,7 @@ export function fakeGitHub() {
     permission: "write",
     files: [] as Array<{ filename: string; status: string; additions: number; patch?: string }>,
     moreFiles: false,
+    filesHead: undefined as string | undefined, // lets the file list lag behind the PR's head
     comments: [] as FakeComment[],
     requests: [] as string[],
     // Runs before each request and may return a response or throw to simulate a failure.
@@ -40,11 +41,13 @@ export function fakeGitHub() {
     if (path.startsWith("/app/installations/")) return Response.json({
       suspended_at: github.suspended ? "2026-01-01T00:00:00Z" : null, permissions: { pull_requests: github.permission },
     });
-    if (path.endsWith("/files")) return Response.json(github.files, {
+    if (path.endsWith("/files")) return Response.json(github.files.map((file) => ({
+      changes: file.additions, contents_url: `https://api.github.com/repos/o/r/contents/f?ref=${github.filesHead ?? github.head}`, ...file,
+    })), {
       headers: github.moreFiles ? { link: '<https://api.github.com/next>; rel="next"' } : {},
     });
     if (/\/pulls\/\d+$/.test(path)) return Response.json({
-      state: github.open ? "open" : "closed", head: { sha: github.head }, base: { repo: { private: github.private } },
+      state: github.open ? "open" : "closed", head: { sha: github.head }, changed_files: github.files.length, base: { repo: { private: github.private } },
     });
     const toJson = (comment: FakeComment) => ({ id: comment.id, body: comment.body, performed_via_github_app: { id: comment.appId } });
     if (method === "GET") return Response.json(github.comments.map(toJson));

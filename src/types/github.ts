@@ -62,6 +62,7 @@ export interface PullRequestPatches {
 export interface LivePullRequest {
     open: boolean;
     headSha: string;
+    changedFiles: number;
     private: boolean; // visibility of the repository receiving the PR
 }
 
@@ -74,5 +75,5 @@ export interface InstallationAccess {
 // The reads that secret scanning needs from GitHub.
 export interface PullRequestReader {
     getPullRequest(repositoryId: number, number: number): Promise<LivePullRequest>;
-    listPatches(repositoryId: number, number: number): Promise<PullRequestPatches>;
+    listPatches(repositoryId: number, number: number, live: LivePullRequest): Promise<PullRequestPatches>;
 }

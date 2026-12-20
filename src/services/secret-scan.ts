@@ -1,4 +1,5 @@
 import type pg from "pg";
+import type { LivePullRequest } from "../types/github.js";
 import type { SecretScanJob } from "../types/secret-scan.js";
 import { CommentRateLimitError, CommentRejectedError, installationDeadline, recordDeadline } from "./pr-checks.js";
 import type { ScanClient } from "./scan-client.js";
@@ -20,7 +21,7 @@ export type ScanOutcome = { retry: false; followUp?: boolean } | { retry: true; 
 
 // Whether a scan of this head may go ahead, judged from GitHub's current state.
 type Eligibility =
-    | { kind: "eligible" }
+    | { kind: "eligible"; live: LivePullRequest }
     | { kind: "disabled" }
     | { kind: "blocked"; detail: string }
     | { kind: "outdated"; detail: string; liveHead?: string };
@@ -34,8 +35,8 @@ async function checkEligibility(api: ScanClient, scan: PendingScan, enabled: () 
     if (live.private) return { kind: "blocked", detail: "repository is private" };
     if (!live.open) return { kind: "outdated", detail: "pull request is not open" };
     if (live.headSha !== scan.headSha) return { kind: "outdated", detail: "pull request head changed", liveHead: live.headSha };
-    // Checked last so a switch flipped during the GitHub reads still counts.
-    return enabled() ? { kind: "eligible" } : { kind: "disabled" };
+    // Recheck the switch last, so disabling the feature always prevents the write that follows.
+    return enabled() ? { kind: "eligible", live } : { kind: "disabled" };
 }
 
 // Run one scan from its stored request. Every step can safely run again.
@@ -79,10 +80,14 @@ export async function runSecretScan({ db, apiFor, enabled }: SecretScanDependenc
         if (before.kind !== "eligible") return await stop(before);
 
         // Patches and findings exist only inside this function call.
-        const result = scanPullRequest(await api.listPatches(scan.repositoryId, scan.number));
+        const result = scanPullRequest(await api.listPatches(scan.repositoryId, scan.number, before.live));
 
         const client = await db.connect();
+        // Without a listener, a connection lost during a GitHub call would crash the whole worker.
+        const onLost = () => console.error("[worker] secret scan lost its database connection");
+        client.on("error", onLost);
         try {
+            // Hold the PR lock across the GitHub calls. Claims use "db" so a rollback cannot erase them.
             await client.query("BEGIN");
             await lockPullRequest(client, scan);
             const plan = await planAdvisory(db, api, scan, result);
@@ -108,15 +113,19 @@ export async function runSecretScan({ db, apiFor, enabled }: SecretScanDependenc
             if (advisory?.outcome === "failed") return await close("blocked", advisory.detail);
             return movedTo ? { retry: false, followUp: true } : { retry: false };
         } catch (error) {
-            await client.query("ROLLBACK");
+            await client.query("ROLLBACK").catch(onLost);
             throw error;
         } finally {
+            client.off("error", onLost);
             client.release();
         }
     } catch (error) {
+        // Access problems need a person, so stop. Everything else is retried within the budget.
         if (error instanceof CommentRejectedError) return close("blocked", error.message);
         const retryAt = error instanceof CommentRateLimitError ? error.retryAt : undefined;
         if (retryAt) await recordDeadline(db, scan.installationId, retryAt);
+        // Log only the error's type, because its message could quote a response.
+        console.error(`[worker] secret scan attempt ${attempt} failed: ${error instanceof Error ? error.constructor.name : "unknown"}`);
         const unconfirmed = error instanceof UnconfirmedPostError;
         const detail = unconfirmed ? "advisory post unconfirmed" : retryAt ? "GitHub rate limited the scan" : "GitHub or storage is unavailable";
         if (attempt >= MAX_ATTEMPTS) return close("failed", `${detail} (retry budget exhausted)`, unconfirmed ? "unresolved" : "failed");

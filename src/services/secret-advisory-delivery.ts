@@ -19,12 +19,12 @@ export interface AdvisoryResult {
     wrote: boolean;
 }
 
-const keyOf = (scan: PendingScan) => [scan.repositoryId, scan.number, SECRET_ADVISORY_MARKER];
+const claimKey = (scan: PendingScan) => [scan.repositoryId, scan.number, SECRET_ADVISORY_MARKER];
 
 export async function planAdvisory(db: pg.Pool, api: AdvisoryCommentApi, scan: PendingScan, result: PullRequestScan): Promise<AdvisoryPlan> {
     const { rows } = await db.query<{ state: string }>(
         `SELECT state FROM pull_request_warnings
-         WHERE repository_github_id = $1 AND pull_request_number = $2 AND marker = $3`, keyOf(scan),
+         WHERE repository_github_id = $1 AND pull_request_number = $2 AND marker = $3`, claimKey(scan),
     );
     const state = rows[0]?.state;
     const mayExist = state === "posted" || state === "sending";
@@ -52,20 +52,24 @@ export async function applyAdvisory(db: pg.Pool, api: AdvisoryCommentApi, scan: 
     if (plan.action !== "keep" && deadline) throw new CommentRateLimitError(deadline);
 
     if (plan.action !== "create") {
-        // Repeating an edit is harmless, so it needs no claim.
-        if (plan.action === "update") await api.updateComment(scan.repositoryId, plan.comment.id, plan.body);
         await savePosted(db, scan, plan.comment.id);
+        if (plan.action === "update") {
+            // Commit this note first, so an interrupted edit is never mistaken for a finished one.
+            await db.query(`UPDATE pull_request_warnings SET updating = TRUE
+                WHERE repository_github_id = $1 AND pull_request_number = $2 AND marker = $3`, claimKey(scan));
+            await api.updateComment(scan.repositoryId, plan.comment.id, plan.body);
+        }
         const wrote = plan.action === "update";
         return { outcome: "posted", detail: wrote ? "updated the secret advisory" : "secret advisory is already current", wrote };
     }
 
     // Commit the claim on its own connection first, so a crash cannot lead to a second post.
     const claimed = await db.query(
-        `INSERT INTO pull_request_warnings (repository_github_id, pull_request_number, marker, state, sending_delivery_id)
-         VALUES ($1, $2, $3, 'sending', $4)
+        `INSERT INTO pull_request_warnings (repository_github_id, pull_request_number, marker, state, sending_delivery_id, updating)
+         VALUES ($1, $2, $3, 'sending', $4, TRUE)
          ON CONFLICT (repository_github_id, pull_request_number, marker) DO UPDATE SET
-           state = 'sending', retry_at = NULL, sending_delivery_id = EXCLUDED.sending_delivery_id
-         WHERE pull_request_warnings.state = 'ready'`, [...keyOf(scan), scan.deliveryId],
+           state = 'sending', updating = TRUE, retry_at = NULL, sending_delivery_id = EXCLUDED.sending_delivery_id
+         WHERE pull_request_warnings.state = 'ready'`, [...claimKey(scan), scan.deliveryId],
     );
     if (!claimed.rowCount) throw new UnconfirmedPostError();
 
@@ -90,7 +94,7 @@ export async function applyAdvisory(db: pg.Pool, api: AdvisoryCommentApi, scan: 
 async function setState(db: pg.Pool, scan: PendingScan, state: "ready" | "failed"): Promise<void> {
     await db.query(
         `UPDATE pull_request_warnings SET state = $4, retry_at = now()
-         WHERE repository_github_id = $1 AND pull_request_number = $2 AND marker = $3 AND state = 'sending'`, [...keyOf(scan), state],
+         WHERE repository_github_id = $1 AND pull_request_number = $2 AND marker = $3 AND state = 'sending'`, [...claimKey(scan), state],
     );
 }
 
@@ -101,6 +105,6 @@ async function savePosted(db: pg.Pool, scan: PendingScan, commentId: number | un
          VALUES ($1, $2, $3, 'posted', $4)
          ON CONFLICT (repository_github_id, pull_request_number, marker) DO UPDATE SET
            state = 'posted', retry_at = NULL, comment_id = COALESCE(EXCLUDED.comment_id, pull_request_warnings.comment_id)`,
-        [...keyOf(scan), commentId ?? null],
+        [...claimKey(scan), commentId ?? null],
     );
 }

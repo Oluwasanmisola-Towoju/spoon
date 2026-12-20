@@ -90,7 +90,7 @@ Off by default. With `SECRET_SCANNING_ENABLED=true` and a configured GitHub App,
 - A clean scan posts nothing. It also leaves an existing comment unchanged, because resolving advisories is not built yet. A deleted comment is not posted again.
 - Set the switch to `false` and restart the worker to stop. Existing comments stay, and unfinished scans wait in PostgreSQL.
 
-In `secret_scans`, `blocked` means access must change first (private repository, missing grant, suspended App), `failed` means five attempts ran out, and `superseded` means the PR closed or moved to another head. After fixing the cause, push again or reopen the PR to request a new scan. If GitHub rejected the comment itself, first release it with `recover_pr_warning` (below) and the marker `<!-- spoon:potential-secrets -->`.
+In `secret_scans`, `blocked` means access must change first (private repository, missing grant, suspended App), `failed` means five attempts ran out, and `superseded` means the PR closed or moved to another head. After fixing the cause, push again or reopen the PR to request a new scan. If GitHub rejected the comment itself, first release it with `recover_pr_warning` (below) and the marker `<!-- spoon:potential-secrets -->`. If a delivery's `secret-scan` outcome stays `unresolved`, the worker stopped or lost contact while posting, and Spoon will not risk a duplicate. Follow the `confirmed-unsent` steps below with the same marker.
 
 ## Local verification
 
