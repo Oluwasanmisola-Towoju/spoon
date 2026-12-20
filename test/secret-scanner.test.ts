@@ -105,3 +105,72 @@ describe("scanPatch", () => {
     });
   });
 });
+
+// Build fake token bodies at runtime so no complete credential appears in this file.
+const body = (length: number, alphabet = "a1B2c3D4e5F6g7H8") => alphabet.repeat(Math.ceil(length / alphabet.length)).slice(0, length);
+const scanLine = (content: string) => scanPatch("x.ts", `@@ -0,0 +1 @@\n+${content}`).findings.map(({ kind }) => kind);
+const JWT = `${"ey" + "J"}${body(40)}.${"ey" + "J"}${body(400)}.${body(80)}`;
+const OPENAI_MARK = "T3Blbk" + "FJ";
+const PEM = (label: string) => "-----BEGIN " + `${label}PRIVATE KEY` + "-----";
+
+describe("credential rules", () => {
+  it.each([
+    ["GitHub token", "gh" + "o_" + body(36)],
+    ["GitHub token", "gh" + "s_" + body(36)],
+    ["GitHub token", "gh" + `s_12345_${JWT}`], // the long installation token format GitHub uses now
+    ["GitHub token", "github" + "_pat_" + body(22) + "_" + body(59)],
+    ["AWS access key ID", "AK" + "IA" + body(16, "ABCD2345")],
+    ["AWS access key ID", "AS" + "IA" + body(16, "WXYZ6723")],
+    ["Google API key", "AI" + "za" + body(34) + "-"], // a key may end in a dash
+    ["Stripe live key", "sk" + "_live_" + body(24)],
+    ["Stripe live key", "rk" + "_live_" + body(99)],
+    ["Slack token", "xox" + "b-" + `${body(12, "1234")}-${body(12, "5678")}-${body(24)}`],
+    ["Slack token", "xox" + "p-" + `${body(11, "1234")}-${body(11, "5678")}-${body(12, "9012")}-${body(32)}`],
+    ["Slack token", "xapp" + "-1-" + `A${body(10, "B2C3")}-${body(13, "1234")}-${body(64)}`],
+    ["private key", PEM("")],
+    ["private key", PEM("OPENSSH ")],
+    ["private key", PEM("ENCRYPTED ")],
+    ["private key", "-----BEGIN PGP " + "PRIVATE KEY BLOCK-----"],
+    ["GitLab token", "gl" + "pat-" + body(20)],
+    ["GitLab token", "gl" + "pat-" + `${body(27)}.01.${body(9, "0a1b2c")}`], // the routable format
+    ["GitLab token", "gl" + "dt-" + body(20)],
+    ["npm token", "np" + "m_" + body(36)],
+    ["OpenAI API key", "sk" + "-" + body(20) + OPENAI_MARK + body(20)],
+    ["OpenAI API key", "sk" + "-proj-" + body(74) + OPENAI_MARK + body(74)],
+    ["OpenAI API key", "sk" + "-svcacct-" + body(74) + OPENAI_MARK + body(74)],
+  ])("detects a %s exactly once and never returns its value", (kind, secret) => {
+    expect(scanLine(`const value = "${secret}";`)).toEqual([kind]);
+    const result = JSON.stringify(scanPatch("x.ts", `@@ -0,0 +1 @@\n+${secret}`));
+    expect(result).not.toContain(secret.slice(0, 12));
+  });
+
+  it.each([
+    ["GitHub token one character short", "gh" + "p_" + body(35)],
+    ["GitHub fine-grained prefix alone", "github" + "_pat_" + body(20)],
+    ["AWS key one character short", "AK" + "IA" + body(15, "ABCD2345")],
+    ["AWS key with impossible digits", "AK" + "IA" + body(16, "ABCD0189")],
+    ["Google key one character long", "AI" + "za" + body(36)],
+    ["Stripe test key", "sk" + "_test_" + body(24)],
+    ["Stripe key one character short", "sk" + "_live_" + body(23)],
+    ["Slack placeholder", "xox" + "b-your-slack-token-goes-here"],
+    ["Slack app prefix alone", "xapp" + "-1-example"],
+    ["public key", "-----BEGIN " + "PUBLIC KEY-----"],
+    ["GitLab token one character short", "gl" + "pat-" + body(19)],
+    ["npm token one character short", "np" + "m_" + body(35)],
+    ["npm environment name", "npm_config_registry_authentication_token_value"],
+    ["OpenAI key without its marker", "sk" + "-proj-" + body(120)],
+    ["token inside a longer identifier", "my" + "gh" + "p_" + body(36)],
+    ["generic password", 'password = "correct-horse-battery-staple"'],
+  ])("ignores a %s", (_name, text) => {
+    expect(scanLine(`const value = "${text}";`)).toEqual([]);
+  });
+
+  it("stays fast on long hostile lines", () => {
+    // Each line repeats a token prefix to provoke regular-expression backtracking.
+    const hostile = ["xox" + "b-" + "1-".repeat(200_000) + "_", "sk" + "-" + "a".repeat(400_000), ("sk" + "-").repeat(150_000),
+      "ghs_".repeat(100_000), ("gl" + "pat-").repeat(80_000), "AIza".repeat(100_000)];
+    const started = Date.now();
+    for (const line of hostile) scanLine(line);
+    expect(Date.now() - started).toBeLessThan(2_000);
+  });
+});

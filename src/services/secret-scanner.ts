@@ -1,18 +1,31 @@
-// finds credentials that a pr adds. reads the GH diff and never reports the secret itself
+// Finds potential credentials that a PR adds, and never returns the matched value.
 export interface SecretFinding {
     path: string;
     line: number;
     kind: string;
 }
 
-// rules are well-known credential format format
+// Match only documented provider formats, and refuse to start or stop in the middle of a longer token.
+const rule = (kind: string, format: RegExp) => ({
+    kind, pattern: new RegExp(`(?<![A-Za-z0-9_-])(?:${format.source})(?![A-Za-z0-9_-])`),
+});
+
 const RULES: { kind: string; pattern: RegExp }[] = [
-    { kind: "GitHub token", pattern: /\b(?:gh[pousr]_[A-Za-z0-9]{36,255}|github_pat_[A-Za-z0-9_]{50,255})\b/ },
-    { kind: "AWS access key ID", pattern: /\b(?:AKIA|ASIA)[A-Z0-9]{16}\b/ },
-    { kind: "private key", pattern: /-----BEGIN (?:RSA |EC |DSA |OPENSSH |PGP )?PRIVATE KEY(?: BLOCK)?-----/ },
-    { kind: "Slack token", pattern: /\bxox[baprs]-[A-Za-z0-9-]{10,}\b/ },
-    { kind: "Stripe live key", pattern: /\b[sr]k_live_[A-Za-z0-9]{24,}\b/ },
-    { kind: "Google API key", pattern: /\bAIza[0-9A-Za-z_-]{35}\b/ },
+    // Covers classic tokens, fine-grained tokens, and the long JWT form of installation tokens.
+    rule("GitHub token", /gh[pousr]_[A-Za-z0-9]{36,255}|github_pat_[A-Za-z0-9_]{50,255}|ghs_(?:\d+_)?eyJ[\w-]+\.[\w-]+\.[\w-]+/),
+    // AWS key IDs use the base32 alphabet, so the digits 0, 1, 8 and 9 never appear.
+    rule("AWS access key ID", /(?:AKIA|ASIA)[A-Z2-7]{16}/),
+    // The PEM header alone is enough, because the key body follows on later lines.
+    { kind: "private key", pattern: /-----BEGIN (?:(?:RSA|EC|DSA|OPENSSH|ENCRYPTED) )?PRIVATE KEY-----|-----BEGIN PGP PRIVATE KEY BLOCK-----/ },
+    // Real Slack tokens carry numeric IDs after the prefix, which placeholders lack.
+    rule("Slack token", /xox[abprs]-(?:\d{1,20}-){1,4}[A-Za-z0-9]{16,255}|xapp-\d-[A-Z0-9]{8,20}-\d{8,20}-[A-Za-z0-9]{32,255}/),
+    rule("Stripe live key", /[sr]k_live_[A-Za-z0-9]{24,255}/),
+    rule("Google API key", /AIza[A-Za-z0-9_-]{35}/),
+    // Covers personal, deploy, runner and trigger tokens. Newer ones add a dotted suffix, which may be ignored.
+    rule("GitLab token", /gl(?:pat|dt|rt|ptt)-[A-Za-z0-9_-]{20,300}/),
+    rule("npm token", /npm_[A-Za-z0-9]{36}/),
+    // Every OpenAI key contains this fixed marker, which separates it from other "sk-" strings.
+    rule("OpenAI API key", /sk-(?:proj-|svcacct-|admin-)?[A-Za-z0-9_-]{20,200}T3BlbkFJ[A-Za-z0-9_-]{20,200}/),
 ];
 
 // The result says whether every line the patch promised was actually examined.
@@ -70,8 +83,8 @@ export function scanPatch(path: string, patch: string): PatchScan {
         if (added) {
             addedLines += 1;
             const content = text.slice(1);
-            for (const rule of RULES) {
-                if (rule.pattern.test(content)) findings.push({ path, line: newLine, kind: rule.kind });
+            for (const { kind, pattern } of RULES) {
+                if (pattern.test(content)) findings.push({ path, line: newLine, kind });
             }
         }
         // Removed lines do not exist in the new file, so only other lines advance its position.
