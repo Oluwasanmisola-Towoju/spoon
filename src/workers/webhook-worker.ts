@@ -3,6 +3,8 @@ import type pg from "pg";
 import { createRedisConnection } from "../queue/connections.js";
 import { WEBHOOK_QUEUE_NAME } from "../queue/webhook-queue.js";
 import { PermanentWebhookError, processWebhook } from "../services/webhook-handlers.js";
+import { WarningProcessingError, type WarningResult } from "../services/pr-checks.js";
+import { recordDeliveryWarning } from "../services/store.js";
 import type { WebhookJob } from "../types/webhook.js";
 import type { PullRequestChecker } from "../services/pr-checker.js";
 
@@ -18,6 +20,15 @@ class PermanentWarningError extends UnrecoverableError {}
 export function createWebhookWorker(db: pg.Pool, redisUrl: string, options: WorkerOptions = {}) {
     const connection = createRedisConnection(redisUrl);
 
+    // Keep the legacy summary columns and add a separate row for the advisory type that ran.
+    const recordOutcome = async (deliveryId: string, warning: string | undefined, status: string, detail: string) => {
+        await db.query(
+            `UPDATE webhook_deliveries SET warning_outcome = $2, warning_detail = $3
+             WHERE delivery_id = $1 AND warning_outcome IS DISTINCT FROM 'posted'`, [deliveryId, status, detail]
+        );
+        if (warning) await recordDeliveryWarning(db, deliveryId, warning, status, detail);
+    };
+
     const worker = new Worker<WebhookJob>(
         options.queueName ?? WEBHOOK_QUEUE_NAME,
         async (job, token) => {
@@ -30,17 +41,13 @@ export function createWebhookWorker(db: pg.Pool, redisUrl: string, options: Work
 
                 // The data is safely in Postgres. Record the advisory result separately.
                 if (job.data.event === "pull_request") {
-                    const result = await options.checker?.(job.data.payload, job.data.deliveryId)
+                    const result: WarningResult = await options.checker?.(job.data.payload, job.data.deliveryId)
                         ?? { status: "skipped", detail: "GitHub App not configured" };
                     // Count starts because moving a job to delayed does not increment attemptsMade.
                     const exhausted = result.retry && job.attemptsStarted >= (job.opts.attempts ?? 1);
                     const status = exhausted && result.status === "deferred" ? "failed" : result.status;
                     const detail = exhausted ? `${result.detail} (retry budget exhausted)` : result.detail;
-                    await db.query(
-                        `UPDATE webhook_deliveries SET warning_outcome = $2, warning_detail = $3
-                         WHERE delivery_id = $1 AND warning_outcome IS DISTINCT FROM 'posted'`,
-                        [job.data.deliveryId, status, detail]
-                    );
+                    await recordOutcome(job.data.deliveryId, result.warning, status, detail);
                     if (status === "failed" || exhausted) throw new PermanentWarningError(detail);
                     if (result.retry) {
                         // Reuse the queue's configured policy while honoring GitHub's absolute deadline.
@@ -62,9 +69,8 @@ export function createWebhookWorker(db: pg.Pool, redisUrl: string, options: Work
                     // Await failure recording before BullMQ can start a retry that clears the error.
                     if (ingested) {
                         const exhausted = job.attemptsStarted >= (job.opts.attempts ?? 1);
-                        await db.query(`UPDATE webhook_deliveries SET warning_outcome = $2, warning_detail = $3
-                            WHERE delivery_id = $1 AND warning_outcome IS DISTINCT FROM 'posted'`,
-                            [job.data.deliveryId, exhausted ? "failed" : "deferred", detail]);
+                        const warning = error instanceof WarningProcessingError ? error.warning : undefined;
+                        await recordOutcome(job.data.deliveryId, warning, exhausted ? "failed" : "deferred", detail);
                     } else await db.query(
                         "UPDATE webhook_deliveries SET error = $2 WHERE delivery_id = $1 AND processed_at IS NULL",
                         [job.data.deliveryId, detail],

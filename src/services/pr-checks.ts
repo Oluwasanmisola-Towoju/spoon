@@ -53,6 +53,14 @@ export interface WarningResult {
   detail: string;
   retry?: true;
   retryAt?: number;
+  warning?: string; // which advisory this describes, absent when no rule applied
+}
+
+// Names the advisory behind an unexpected failure without carrying the original message.
+export class WarningProcessingError extends Error {
+  constructor(readonly warning: string) {
+    super("Advisory processing failed");
+  }
 }
 
 // The GitHub adapter reports a definite rejection and when another request is allowed.
@@ -163,7 +171,12 @@ If you plan to update the pull request, check that the source repository and bra
     return { status: "skipped", detail: "nothing to flag" };
   }
 
-  return sendWarning(db, () => apiFor(installationId), facts, warning, prId, updatedAt, installationId, deliveryId);
+  try {
+    const result = await sendWarning(db, () => apiFor(installationId), facts, warning, prId, updatedAt, installationId, deliveryId);
+    return { ...result, warning: warning.name };
+  } catch {
+    throw new WarningProcessingError(warning.name);
+  }
 }
 
 // Check GitHub for pre-existing comments, then commit a database claim before any write.

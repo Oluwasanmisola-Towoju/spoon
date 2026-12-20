@@ -15,7 +15,7 @@ import { SwrCache } from "../src/services/cache.js";
 import { AvatarService } from "../src/services/avatars.js";
 import { createPrCommentApi } from "../src/services/github-app.js";
 import { RepoNotFoundError } from "../src/services/github.js";
-import { MAIN_BRANCH_MARKER, runPullRequestChecks, type PrCommentApi } from "../src/services/pr-checks.js";
+import { CommentRejectedError, CommentUnsentError, MAIN_BRANCH_MARKER, runPullRequestChecks, type PrCommentApi } from "../src/services/pr-checks.js";
 import { DEMO_REPO, forkEvent, pullRequestEvent, sign } from "./fixtures/webhook.js";
 import type { FastifyInstance } from "fastify";
 import type { WebhookJob } from "../src/types/webhook.js";
@@ -99,7 +99,7 @@ describe.skipIf(!up)("queue -> worker -> database", () => {
   afterAll(async () => {
     await close();
     await queue.close();
-    await pool.query("DELETE FROM pr_advisory_observations WHERE github_id BETWEEN 7300001 AND 7300036");
+    await pool.query("DELETE FROM pr_advisory_observations WHERE github_id BETWEEN 7300001 AND 7300099");
     await pool.query("DELETE FROM installation_comment_cooldowns WHERE installation_id = 99");
     await pool.query("DELETE FROM pull_request_warnings WHERE repository_github_id = $1", [DEMO_REPO.id]);
     await pool.query("DELETE FROM repositories WHERE github_id = ANY($1)", [[DEMO_REPO.id, visibilityRaceRepoId]]);
@@ -619,6 +619,55 @@ describe.skipIf(!up)("queue -> worker -> database", () => {
       expect(posted[1].body).toContain("<!-- spoon:pr-source-unavailable -->");
       expect(posted[1].body).toContain("Spoon cannot access the source repository");
       expect(posted[1].body).not.toMatch(/delet/i);
+    } finally {
+      commentApi = undefined;
+      await app.close();
+    }
+  });
+
+  // Every advisory type owns a row per delivery, so one outcome cannot overwrite another.
+  const typedWarnings = async (id: string) => (await pool.query(
+    "SELECT warning, outcome FROM webhook_delivery_warnings WHERE delivery_id = $1", [id])).rows;
+
+  it.each([
+    ["permanently failed", 37, new CommentRejectedError(403), "failed"],
+    ["deferred", 38, new CommentUnsentError(), "deferred"],
+    ["unconfirmed", 39, new Error("lost response"), "unresolved"],
+  ])("posts the source warning while the default-branch warning is %s", async (_name, number, failure, outcome) => {
+    const posted: string[] = [];
+    commentApi = () => ({
+      hasComment: async (_repositoryId, _number, marker) => posted.some((body) => body.includes(marker)),
+      async createComment(_repositoryId, _number, body) {
+        if (body.includes(MAIN_BRANCH_MARKER)) throw failure;
+        posted.push(body);
+      },
+    });
+    const app = await buildApp({ webhookSecret: secret, enqueueWebHook: queue.add });
+    try {
+      const pr = { prId: 7300000 + number, number };
+      const first = await deliver(app, "pull_request", appPullRequest(pr));
+      expect((await waitForWarning(first.id)).warning_outcome).toBe(outcome);
+      const second = await deliver(app, "pull_request", appPullRequest({ ...pr, action: "labeled", deletedFork: true }));
+      expect((await waitForWarning(second.id)).warning_outcome).toBe("posted");
+      expect(await typedWarnings(first.id)).toEqual([{ warning: "default-branch", outcome }]);
+      expect(await typedWarnings(second.id)).toEqual([{ warning: "source-unavailable", outcome: "posted" }]);
+      expect(posted).toHaveLength(1);
+    } finally {
+      commentApi = undefined;
+      await app.close();
+    }
+  });
+
+  it("types an unexpected checker failure and records nothing when no rule applied", async () => {
+    commentApi = () => { throw new Error("private exception diagnostic"); };
+    const app = await buildApp({ webhookSecret: secret, enqueueWebHook: queue.add });
+    try {
+      const failed = await deliver(app, "pull_request", appPullRequest({ prId: 7300040, number: 40 }));
+      await waitForWarning(failed.id);
+      expect(await typedWarnings(failed.id)).toEqual([{ warning: "default-branch", outcome: "deferred" }]);
+      const quiet = await deliver(app, "pull_request", appPullRequest({ prId: 7300041, number: 41, headRef: "topic" }));
+      expect((await waitForWarning(quiet.id)).warning_outcome).toBe("skipped");
+      expect(await typedWarnings(quiet.id)).toEqual([]);
     } finally {
       commentApi = undefined;
       await app.close();

@@ -116,3 +116,10 @@ export async function observePullRequests(db: Queryable, ids: number[], updated:
         ON CONFLICT (github_id) DO UPDATE SET source_updated_at = EXCLUDED.source_updated_at
         WHERE EXCLUDED.source_updated_at > pr_advisory_observations.source_updated_at`, [ids, updated]);
 }
+
+// Record one advisory type's result for a delivery. A confirmed post is final.
+export async function recordDeliveryWarning(db: Queryable, deliveryId: string, warning: string, outcome: string, detail: string) {
+    await db.query(`INSERT INTO webhook_delivery_warnings (delivery_id, warning, outcome, detail) VALUES ($1, $2, $3, $4)
+        ON CONFLICT (delivery_id, warning) DO UPDATE SET outcome = EXCLUDED.outcome, detail = EXCLUDED.detail, updated_at = now()
+        WHERE webhook_delivery_warnings.outcome <> 'posted'`, [deliveryId, warning, outcome, detail]);
+}
