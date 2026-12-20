@@ -1,6 +1,6 @@
 // test/secret-scanner.test.ts
 import { describe, expect, it } from "vitest";
-import { scanPatch } from "../src/services/secret-scanner.js";
+import { scanPatch, scanPullRequest } from "../src/services/secret-scanner.js";
 
 // Fake credentials assembled at runtime from pieces. Written out whole in the
 // source, they would trip GitHub's own secret scanning when you push.
@@ -172,5 +172,27 @@ describe("credential rules", () => {
     const started = Date.now();
     for (const line of hostile) scanLine(line);
     expect(Date.now() - started).toBeLessThan(2_000);
+  });
+});
+
+describe("scanPullRequest", () => {
+  const ok = { path: "ok.ts", additions: 1, patch: `@@ -0,0 +1 @@\n+${AWS_KEY}` };
+
+  it("combines findings and reports full coverage", () => {
+    const result = scanPullRequest({ files: [ok, { ...ok, path: "two.ts" }], skippedFiles: 0, moreFiles: false });
+    expect(result.findings.map(({ path }) => path)).toEqual(["ok.ts", "two.ts"]);
+    expect(result).toMatchObject({ skippedFiles: 0, moreFiles: false, complete: true });
+  });
+
+  it("counts malformed patches and patches with fewer additions than GitHub reported", () => {
+    // The second patch is cut at a hunk boundary, so only GitHub's own total reveals the gap.
+    const files = [{ path: "bad.ts", additions: 1, patch: "garbage" }, { ...ok, additions: 900 }, ok];
+    const result = scanPullRequest({ files, skippedFiles: 3, moreFiles: false });
+    expect(result.findings).toHaveLength(2);
+    expect(result).toMatchObject({ skippedFiles: 5, complete: false });
+  });
+
+  it("is incomplete when GitHub listed more files than Spoon reads", () => {
+    expect(scanPullRequest({ files: [], skippedFiles: 0, moreFiles: true }).complete).toBe(false);
   });
 });

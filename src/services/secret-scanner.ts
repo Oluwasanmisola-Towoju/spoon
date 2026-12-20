@@ -1,3 +1,5 @@
+import type { PullRequestPatches } from "../types/github.js";
+
 // Finds potential credentials that a PR adds, and never returns the matched value.
 export interface SecretFinding {
     path: string;
@@ -98,4 +100,23 @@ export function scanPatch(path: string, patch: string): PatchScan {
     // Lines still owed at the end mean the patch was truncated.
     if (oldLeft > 0 || newLeft > 0) complete = false;
     return { findings, addedLines, complete };
+}
+
+// The result for a whole PR. Only a complete scan may be described as clean.
+export interface PullRequestScan {
+    findings: SecretFinding[];
+    skippedFiles: number;
+    moreFiles: boolean;
+    complete: boolean;
+}
+
+export function scanPullRequest({ files, skippedFiles, moreFiles }: PullRequestPatches): PullRequestScan {
+    const findings: SecretFinding[] = [];
+    for (const file of files) {
+        const scan = scanPatch(file.path, file.patch);
+        for (const finding of scan.findings) findings.push(finding);
+        // Comparing with GitHub's total catches a patch that was cut exactly between two hunks.
+        if (!scan.complete || scan.addedLines !== file.additions) skippedFiles += 1;
+    }
+    return { findings, skippedFiles, moreFiles, complete: skippedFiles === 0 && !moreFiles };
 }

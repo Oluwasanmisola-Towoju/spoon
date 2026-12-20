@@ -88,7 +88,7 @@ export function createPrCommentApi(octokit: Octokit, appId: number, getBotLogin:
 }
 
 // GitHub uses Retry-After for secondary limits and an epoch reset time for exhausted quotas.
-function throwCommentError(error: unknown): never {
+export function throwCommentError(error: unknown): never {
     const failure = error as { status?: number; message?: string; response?: { headers?: Record<string, string> } } | null;
     const headers = failure?.response?.headers ?? {};
     const retryAfter = headers["retry-after"];

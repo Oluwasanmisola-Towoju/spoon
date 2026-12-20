@@ -1,13 +1,19 @@
 import { Octokit }  from "@octokit/rest";
+import { z } from "zod";
 import type {
     Fetched,
     GitHubClient,
     GitHubFork,
     GitHubPullRequest,
     GitHubUser,
+    PullRequestPatches,
+    PullRequestReader,
 } from "../types/github.js";
+import { throwCommentError } from "./github-app.js";
 
 const PER_PAGE = 100; // max allowed by GitHub
+const MAX_PATCH_PAGES = 5; // 5 pages of 100 caps one scan at 500 files
+const MAX_PATCH_BYTES = 5 * 1024 * 1024; // all patches of one scan together
 const DEFAULT_MAX_PAGES = 10; // cap how many pages we fetch to protect rate limit
 
 // using custom errrors instead of parsing message strings makes it easier to handle specific errors in the sync service
@@ -166,5 +172,57 @@ export function createGitHubClient(octokit: Octokit, maxPages = DEFAULT_MAX_PAGE
             }
             return { items, complete } satisfies Fetched<GitHubPullRequest>;
         }
+    };
+}
+
+// Octokit returns malformed JSON as plain text, so check the shape before using it.
+const filesSchema = z.array(z.object({
+    filename: z.string(),
+    status: z.string(),
+    additions: z.number().int(),
+    patch: z.string().optional(),
+}));
+
+// Validation details can quote the response, so replace them with a fixed message.
+function parseResponse<T>(schema: z.ZodType<T>, data: unknown): T {
+    const parsed = schema.safeParse(data);
+    if (!parsed.success) throw new Error("GitHub returned an unexpected response");
+    return parsed.data;
+}
+
+// Reads one PR by repository ID, so a renamed or recreated repository cannot redirect the request.
+export function createPullRequestReader(octokit: Octokit): PullRequestReader {
+    // The error translator drops GitHub's response text, which could quote source code.
+    const get = (route: string, parameters: Record<string, unknown>) => octokit.request(`GET ${route}`, {
+        ...parameters, request: { redirect: "error", signal: AbortSignal.timeout(10_000) },
+    }).catch(throwCommentError);
+
+    return {
+        async listPatches(repositoryId, number) {
+            const result: PullRequestPatches = { files: [], skippedFiles: 0, moreFiles: false };
+            let bytesLeft = MAX_PATCH_BYTES;
+
+            for (let page = 1; page <= MAX_PATCH_PAGES; page++) {
+                const { data, headers } = await get("/repositories/{repositoryId}/pulls/{number}/files", {
+                    repositoryId, number, per_page: PER_PAGE, page,
+                });
+                for (const file of parseResponse(filesSchema, data)) {
+                    // Removed and unchanged files cannot add a line, so they leave no gap.
+                    if (file.status === "removed" || file.status === "unchanged") continue;
+
+                    // GitHub omits patches for binary and oversized files without saying which applies.
+                    const size = Buffer.byteLength(file.patch ?? "");
+                    if (file.patch === undefined || size > bytesLeft) {
+                        result.skippedFiles += 1;
+                        continue;
+                    }
+                    bytesLeft -= size;
+                    result.files.push({ path: file.filename, additions: file.additions, patch: file.patch });
+                }
+                result.moreFiles = /rel="next"/.test(headers.link ?? "");
+                if (!result.moreFiles) break;
+            }
+            return result;
+        },
     };
 }
