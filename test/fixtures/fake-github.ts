@@ -8,6 +8,7 @@ interface FakeComment { id: number; body: string; appId: number }
 export function fakeGitHub() {
   const github = {
     head: "a".repeat(40),
+    base: "d".repeat(40),
     open: true,
     private: false,
     suspended: false,
@@ -47,7 +48,7 @@ export function fakeGitHub() {
       headers: github.moreFiles ? { link: '<https://api.github.com/next>; rel="next"' } : {},
     });
     if (/\/pulls\/\d+$/.test(path)) return Response.json({
-      state: github.open ? "open" : "closed", head: { sha: github.head }, changed_files: github.files.length, base: { repo: { private: github.private } },
+      state: github.open ? "open" : "closed", head: { sha: github.head }, changed_files: github.files.length, base: { sha: github.base, repo: { private: github.private } },
     });
     const toJson = (comment: FakeComment) => ({ id: comment.id, body: comment.body, performed_via_github_app: { id: comment.appId } });
     if (method === "GET") return Response.json(github.comments.map(toJson));

@@ -191,7 +191,7 @@ const livePullRequestSchema = z.object({
     state: z.string(),
     head: z.object({ sha: headShaSchema }),
     changed_files: z.number().int().nonnegative(),
-    base: z.object({ repo: z.object({ private: z.boolean() }) }),
+    base: z.object({ sha: headShaSchema, repo: z.object({ private: z.boolean() }) }),
 });
 
 // Validation details can quote the response, so replace them with a fixed message.
@@ -212,7 +212,7 @@ export function createPullRequestReader(octokit: Octokit): PullRequestReader {
         async getPullRequest(repositoryId, number) {
             const { data } = await get("/repositories/{repositoryId}/pulls/{number}", { repositoryId, number });
             const pr = parseResponse(livePullRequestSchema, data);
-            return { open: pr.state === "open", headSha: pr.head.sha, changedFiles: pr.changed_files, private: pr.base.repo.private };
+            return { open: pr.state === "open", headSha: pr.head.sha, baseSha: pr.base.sha, changedFiles: pr.changed_files, private: pr.base.repo.private };
         },
 
         async listPatches(repositoryId, number, live) {
@@ -230,12 +230,15 @@ export function createPullRequestReader(octokit: Octokit): PullRequestReader {
                 const oversized = Array.isArray(data) && data.length > PER_PAGE;
                 for (const file of parseResponse(filesSchema, oversized ? data.slice(0, PER_PAGE) : data)) {
                     listed += 1;
-                    // Files without added lines leave no gap, here and for pure renames below.
-                    if (file.status === "removed" || file.status === "unchanged") continue;
-
-                    // The branch can move mid-read, and patches from another head must not count for this one.
-                    if (new URL(file.contents_url).searchParams.get("ref") !== live.headSha) throw wrongHead();
-                    headConfirmed = true;
+                    // Deletions can name the base commit. File counts alone never verify a head.
+                    const matches = new URL(file.contents_url).searchParams.get("ref") === live.headSha;
+                    const noPatchNeeded = file.status === "removed" || file.status === "unchanged";
+                    if (!matches && !noPatchNeeded) throw wrongHead();
+                    if (matches) headConfirmed = true;
+                    if (noPatchNeeded) {
+                        if (!matches) result.skippedFiles += 1;
+                        continue;
+                    }
                     if (file.status === "renamed" && file.patch === undefined && file.changes === 0) continue;
 
                     // GitHub omits patches for binary and oversized files without saying which applies.
@@ -252,10 +255,10 @@ export function createPullRequestReader(octokit: Octokit): PullRequestReader {
                 if (oversized) result.moreFiles = true;
                 if (oversized || !result.moreFiles || bytesLeft === 0) break;
             }
-            // An empty or deletion-only listing names no head, so at least its size must match the PR.
+            // A size mismatch without any verified head is evidence of a stale listing.
             if (!headConfirmed && !result.moreFiles && listed !== live.changedFiles) throw wrongHead();
-            // A listing shorter than the PR's own count leaves files that Spoon never saw.
-            if (listed < live.changedFiles) result.moreFiles = true;
+            // An empty page provides no commit evidence, even when GitHub reports zero changes.
+            if (!listed || listed < live.changedFiles) result.moreFiles = true;
             return result;
         },
     };

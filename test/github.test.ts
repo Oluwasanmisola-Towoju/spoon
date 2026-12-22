@@ -132,7 +132,7 @@ describe("listForkPullRequests", () => {
 describe("listPatches", () => {
   const MIB = 1024 * 1024;
   const HEAD = "a".repeat(40);
-  const live = (changedFiles = 1) => ({ open: true, private: false, headSha: HEAD, changedFiles });
+  const live = (changedFiles = 1) => ({ open: true, private: false, headSha: HEAD, baseSha: "d".repeat(40), changedFiles });
   const file = (over: Record<string, unknown> = {}) =>
     ({ filename: "a.ts", status: "modified", additions: 1, changes: 1, patch: "@@ -0,0 +1 @@\n+ok",
       contents_url: `https://api.github.com/repos/o/r/contents/a.ts?ref=${HEAD}`, ...over });
@@ -148,7 +148,7 @@ describe("listPatches", () => {
 
   it("rejects invalid live identifiers before scheduling a follow-up", async () => {
     const reader = createPullRequestReader(fakeOctokit(() => ({ body: {
-      state: "open", head: { sha: "invalid" }, changed_files: 1, base: { repo: { private: false } },
+      state: "open", head: { sha: "invalid" }, changed_files: 1, base: { sha: HEAD, repo: { private: false } },
     } })));
     await expect(reader.getPullRequest(42, 7)).rejects.toThrow("unexpected response");
   });
@@ -223,8 +223,10 @@ describe("listPatches", () => {
     await expect(list([file({ contents_url: "https://api.github.com/repos/o/r/contents/a.ts?ref=other" })], 1)).rejects.toThrow("different head");
     await expect(list([], 2)).rejects.toThrow("different head");
     await expect(list([removed], 2)).rejects.toThrow("different head");
-    expect(await list([removed], 1)).toEqual({ files: [], skippedFiles: 0, moreFiles: false });
-    expect(await list([], 0)).toEqual({ files: [], skippedFiles: 0, moreFiles: false });
+    expect(await list([removed], 1)).toMatchObject({ skippedFiles: 1 });
+    expect(await list([{ ...removed, status: "unchanged" }], 1)).toMatchObject({ skippedFiles: 1 });
+    expect(await list([file({ status: "removed" })], 1)).toMatchObject({ skippedFiles: 0 });
+    expect(await list([], 0)).toMatchObject({ moreFiles: true });
   });
 
   it("never carries library error text out of the client", async () => {

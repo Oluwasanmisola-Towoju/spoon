@@ -48,11 +48,14 @@ export function pullRequestEvent(opts: {
   authorLogin?: string;
   deletedAuthor?: boolean;
   headSha?: string;
+  baseSha?: string;
+  previousBase?: string;
   draft?: boolean;
 } = {}) {
   const repo = opts.repo ?? DEMO_REPO;
   const closed = opts.closed ?? opts.merged ?? false;
   return {
+    changes: opts.previousBase ? { base: { sha: { from: opts.previousBase } } } : undefined,
     action: opts.action ?? "opened",
     installation: opts.installationId === undefined ? undefined : { id: opts.installationId },
     pull_request: {
@@ -70,7 +73,7 @@ export function pullRequestEvent(opts: {
         sha: opts.headSha ?? "a".repeat(40),
         repo: opts.deletedFork ? null : { id: opts.fromFork === false ? repo.id : 7_999_999, default_branch: opts.defaultBranch ?? "main" },
       },
-      base: { repo: repository(repo) },
+      base: { sha: opts.baseSha ?? "d".repeat(40), repo: repository(repo) },
     },
     repository: repository(repo),
   };

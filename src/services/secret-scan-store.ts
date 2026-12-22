@@ -15,13 +15,14 @@ export interface PendingScan extends SecretScanJob {
 
 // Only these fields decide whether an event asks for a scan. Live state is checked later.
 const scanEventSchema = z.object({
-    action: z.enum(["opened", "reopened", "synchronize"]),
+    action: z.enum(["opened", "reopened", "synchronize", "edited"]),
+    changes: z.object({ base: z.object({ sha: z.object({ from: headShaSchema }) }) }).optional(),
     installation: z.object({ id: z.number().int().positive() }),
     pull_request: z.object({
         number: z.number().int().positive(),
         state: z.literal("open"),
         head: z.object({ sha: headShaSchema }),
-        base: z.object({ repo: z.object({ id: z.number().int().positive() }) }),
+        base: z.object({ sha: headShaSchema.optional(), repo: z.object({ id: z.number().int().positive() }) }),
     }),
 });
 
@@ -30,11 +31,22 @@ export async function requestScanForEvent(client: pg.PoolClient, payload: unknow
     const event = scanEventSchema.safeParse(payload);
     if (!event.success) return; // any other event leaves the added lines unchanged
     const { installation, pull_request: pr } = event.data;
-    await requestScan(client, { repositoryId: pr.base.repo.id, number: pr.number, headSha: pr.head.sha }, installation.id, deliveryId);
+    // Edits never enqueue work. A retarget only invalidates the exact old comparison,
+    // so a delayed edit cannot supersede a result for a different base.
+    if (event.data.action === "edited") {
+        const previous = event.data.changes?.base.sha.from;
+        if (previous && previous !== pr.base.sha) {
+            await client.query(`UPDATE secret_scans SET status = 'superseded', detail = 'pull request base changed'
+                WHERE repository_github_id = $1 AND pull_request_number = $2 AND head_sha = $3
+                  AND base_sha = $4 AND status = 'completed'`, [pr.base.repo.id, pr.number, pr.head.sha, previous]);
+        }
+        return;
+    }
+    await requestScan(client, { repositoryId: pr.base.repo.id, number: pr.number, headSha: pr.head.sha }, installation.id, deliveryId, pr.base.sha);
 }
 
 // Create a scan, or ask again when its result is missing, outdated, or may be overtaken by this event.
-export async function requestScan(db: Queryable, scan: SecretScanJob, installationId: number, deliveryId?: string): Promise<void> {
+export async function requestScan(db: Queryable, scan: SecretScanJob, installationId: number, deliveryId?: string, baseSha?: string): Promise<void> {
     await db.query(
         `INSERT INTO secret_scans (repository_github_id, pull_request_number, head_sha, installation_id, delivery_id)
          VALUES ($1, $2, $3, $4, $5)
@@ -45,11 +57,12 @@ export async function requestScan(db: Queryable, scan: SecretScanJob, installati
          WHERE secret_scans.status IN ('superseded', 'blocked', 'failed')
             OR (secret_scans.status = 'pending' AND secret_scans.attempts > 0 AND EXCLUDED.delivery_id IS NOT NULL)
             OR (secret_scans.status = 'completed' AND (
-                NOT EXISTS (SELECT FROM secret_scan_pull_requests latest WHERE latest.repository_github_id = $1
+                $7::text IS NULL OR secret_scans.base_sha IS DISTINCT FROM $7
+                OR NOT EXISTS (SELECT FROM secret_scan_pull_requests latest WHERE latest.repository_github_id = $1
                     AND latest.pull_request_number = $2 AND latest.scanned_head_sha = $3)
                 OR EXISTS (SELECT FROM pull_request_warnings advisory WHERE advisory.repository_github_id = $1
                     AND advisory.pull_request_number = $2 AND advisory.marker = $6 AND advisory.updating)))`,
-        [scan.repositoryId, scan.number, scan.headSha, installationId, deliveryId ?? null, SECRET_ADVISORY_MARKER],
+        [scan.repositoryId, scan.number, scan.headSha, installationId, deliveryId ?? null, SECRET_ADVISORY_MARKER, baseSha ?? null],
     );
 }
 
@@ -93,19 +106,23 @@ export async function lockPullRequest(client: pg.PoolClient, scan: SecretScanJob
 }
 
 // Store counts only. The caller has confirmed that this head is still live.
-export async function completeScan(client: pg.PoolClient, scan: PendingScan, result: PullRequestScan, detail: string): Promise<void> {
-    await client.query(
+export async function completeScan(client: pg.PoolClient, scan: PendingScan, result: PullRequestScan, detail: string, baseSha: string): Promise<string | null> {
+    // RETURNING identifies the delivery that owns the row at the instant of completion.
+    const { rows } = await client.query<{ delivery_id: string | null }>(
         `UPDATE secret_scans SET status = 'completed', finding_count = $4, skipped_files = $5, more_files = $6,
-         complete = $7, detail = $8, finished_at = now()
-         WHERE repository_github_id = $1 AND pull_request_number = $2 AND head_sha = $3`,
-        [...keyOf(scan), result.findings.length, result.skippedFiles, result.moreFiles, result.complete, detail],
+         complete = $7, detail = $8, base_sha = $9, finished_at = now()
+         WHERE repository_github_id = $1 AND pull_request_number = $2 AND head_sha = $3 AND status = 'pending' RETURNING delivery_id`,
+        [...keyOf(scan), result.findings.length, result.skippedFiles, result.moreFiles, result.complete, detail, baseSha],
     );
+
+    if (!rows.length) throw new Error("Scan no longer pending");
 
     // Remember this head as the latest result, and that the comment now matches it.
     await client.query(`UPDATE secret_scan_pull_requests SET scanned_head_sha = $3
         WHERE repository_github_id = $1 AND pull_request_number = $2`, keyOf(scan));
     await client.query(`UPDATE pull_request_warnings SET updating = FALSE
         WHERE repository_github_id = $1 AND pull_request_number = $2 AND marker = $3`, [scan.repositoryId, scan.number, SECRET_ADVISORY_MARKER]);
+    return rows[0].delivery_id;
 }
 
 export interface ScanDispatcher {
@@ -115,15 +132,26 @@ export interface ScanDispatcher {
 
 // Moves pending rows from PostgreSQL to the queue. Queueing the same scan twice is harmless.
 export function createScanDispatcher(db: Queryable, queue: SecretScanQueue): ScanDispatcher {
+    // A restart can safely revisit the first page. Preserve PostgreSQL microseconds
+    // and use the primary key to break ties between requests in the same transaction.
+    type Cursor = { requested_at: string; repository_github_id: string; pull_request_number: number; head_sha: string };
+    let cursor: Cursor | undefined;
     const enqueue = async (deliveryId: string | null) => {
         // Oldest first, in batches, so a long outage cannot flood one recovery pass.
-        const { rows } = await db.query<{ repository_github_id: string; pull_request_number: number; head_sha: string }>(
-            `SELECT repository_github_id, pull_request_number, head_sha FROM secret_scans
-             WHERE status = 'pending' AND ($1::text IS NULL OR delivery_id = $1) ORDER BY requested_at LIMIT 500`, [deliveryId],
+        const after = deliveryId === null ? cursor : undefined;
+        const { rows } = await db.query<Cursor>(
+            `SELECT requested_at::text, repository_github_id, pull_request_number, head_sha FROM secret_scans s
+             WHERE status = 'pending' AND ($1::text IS NULL OR delivery_id = $1)
+               AND ($2::timestamptz IS NULL OR (s.requested_at, repository_github_id, pull_request_number, head_sha)
+                    > ($2, $3, $4, $5))
+             ORDER BY s.requested_at, repository_github_id, pull_request_number, head_sha LIMIT 500`,
+            [deliveryId, after?.requested_at, after?.repository_github_id, after?.pull_request_number, after?.head_sha],
         );
         for (const row of rows) {
             await queue.add({ repositoryId: Number(row.repository_github_id), number: row.pull_request_number, headSha: row.head_sha });
         }
+        // Only advance after successful enqueueing. A short page completes the rotation.
+        if (deliveryId === null) cursor = rows.length === 500 ? rows.at(-1) : undefined;
     };
     return {
         dispatch: (deliveryId) => enqueue(deliveryId),

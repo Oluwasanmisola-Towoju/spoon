@@ -66,6 +66,8 @@ const pullRequestEventSchema = z.object({
 // Retain only fields consumed by ingestion, advisory checks and scan dispatch.
 // In particular, PR descriptions and edited text can contain entire source patches.
 const prJobSchema = pullRequestEventSchema.extend({
+  // Only the previous base commit matters. Edited bodies and branch names stay out of Redis.
+  changes: z.object({ base: z.object({ sha: z.object({ from: z.string() }) }) }).optional().catch(undefined),
   installation: z.object({ id: z.number().int() }).nullish(),
   pull_request: pullRequestEventSchema.shape.pull_request.extend({
     merged: z.boolean().optional(),
@@ -73,8 +75,11 @@ const prJobSchema = pullRequestEventSchema.extend({
       ref: z.string().optional(),
       sha: z.string().optional(),
       repo: z.object({ id: z.number().int(), default_branch: z.string().optional() }).nullable(),
-    }),
-    base: z.object({ repo: repositorySchema.pick({ id: true }).extend({
+    }).transform(({ ref, repo, sha }) => ({
+      // Compare before redaction. Redis only needs the decision, never the branch names.
+      sha, repo: repo && { id: repo.id }, fromDefaultBranch: !!ref && ref === repo?.default_branch,
+    })),
+    base: z.object({ sha: z.string().optional(), repo: repositorySchema.pick({ id: true }).extend({
       name: z.string().optional(), owner: repositorySchema.shape.owner.optional(),
     }) }),
   }),

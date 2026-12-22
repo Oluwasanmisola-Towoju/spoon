@@ -41,7 +41,7 @@ function findingsTable(findings: SecretFinding[]): string {
 function coverageNote({ skippedFiles, moreFiles }: PullRequestScan): string | null {
     const gaps: string[] = [];
     if (skippedFiles > 0) gaps.push(`${count(skippedFiles, "changed file", "changed files")} could not be fully examined.`);
-    if (moreFiles) gaps.push("This pull request has more files than Spoon could read, so some were not examined and their number is unknown.");
+    if (moreFiles) gaps.push("There may be more files than Spoon could read. The number of unexamined files is unknown.");
     return gaps.length ? `**Incomplete scan:** ${gaps.join(" ")}` : null;
 }
 

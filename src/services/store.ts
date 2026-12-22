@@ -77,6 +77,11 @@ export async function recordPrivateRepository(client: pg.PoolClient, githubId: n
 // insert or update a repo and return the internal id for it
 // decided to store it here instead of copy pasting it into the REST sync and webhandlers
 export async function upsertRepository(db: Queryable, repo: RepoRecord): Promise<string> {
+    // Old and new webhook jobs may carry placeholders. Scope them to the GitHub ID
+    // before reclaiming a slug, so one redacted repository cannot delete another.
+    if (repo.name === "[redacted]" || repo.owner === "[redacted]") {
+        repo = { ...repo, name: `[redacted-${repo.id}]` };
+    }
     // handles a repo deleted or name being reused, ON DELETE CASCADE removes its children
     await db.query(
     `DELETE FROM repositories

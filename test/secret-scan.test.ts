@@ -75,7 +75,7 @@ describe.skipIf(!up)("signed webhook -> secret scan", () => {
       scanQueueName, dispatcher,
       async deliver(opts: Parameters<typeof pullRequestEvent>[0] = {}, id = `scan-test-${randomUUID()}`) {
         const payload = JSON.stringify(pullRequestEvent({
-          repo: REPO, installationId: INSTALLATION, prId: 7_500_100, number: 5, headRef: "topic", headSha: github.head, ...opts,
+          repo: REPO, installationId: INSTALLATION, prId: 7_500_100, number: 5, headRef: "topic", headSha: github.head, baseSha: github.base, ...opts,
         }));
         const response = await app.inject({ method: "POST", url: "/webhooks/github", payload, headers: {
           "content-type": "application/json", "x-github-event": "pull_request", "x-github-delivery": id,
@@ -377,7 +377,7 @@ describe.skipIf(!up)("signed webhook -> secret scan", () => {
       await stack.deliver();
       await settled(A, "completed");
       const before = github.comments[0].body;
-      await push(B);
+      await push(B, ["clean.ts", "ordinary code"]);
       await settled(B, "completed");
       expect(github.comments.map(({ body }) => body)).toEqual([before]);
     });
@@ -529,6 +529,45 @@ describe.skipIf(!up)("signed webhook -> secret scan", () => {
       expect(await settled(A, "completed")).toMatchObject({ finding_count: 1, attempts: 2 });
     });
 
+    it("checks the base on reopen even when the edit webhook was missed", async () => {
+      await stack.deliver();
+      await settled(A, "completed");
+      github.base = C;
+      await stack.deliver({ action: "reopened" });
+      expect((await settled(A, "completed")).base_sha).toBe(C);
+      expect(github.count("/files")).toBe(2);
+    });
+
+    it("rescans a reopened comparison after a base change at the same head", async () => {
+      await stack.deliver();
+      await settled(A, "completed");
+      github.base = B;
+      github.files = [];
+      github.addFile("new-base.ts", TOKEN);
+      await stack.deliver({ action: "edited", previousBase: "d".repeat(40) });
+      expect((await scan(A)).status).toBe("superseded");
+      expect(github.count("/files")).toBe(1);
+      await stack.deliver({ action: "reopened" });
+      expect((await settled(A, "completed")).base_sha).toBe(B);
+      expect(github.comments[0].body).toContain("new-base.ts");
+      expect(github.count("POST")).toBe(1);
+    });
+
+    it.each(["GET", "POST"])("rechecks a comparison retargeted during %s comments", async method => {
+      github.intercept = request => {
+        if (request.startsWith(method) && request.endsWith("/comments") && github.base !== B) {
+          github.base = B;
+          github.files = [];
+          github.addFile("new-base.ts", TOKEN);
+        }
+      };
+      await stack.deliver();
+      await settled(A, "completed");
+      expect(github.comments[0].body).toContain("new-base.ts");
+      expect(github.count("POST")).toBe(1);
+      expect(github.count("PATCH")).toBe(method === "POST" ? 1 : 0);
+    });
+
     it("scans a head once even when another event for it arrives during the scan", async () => {
       let arrived = false;
       github.intercept = async (request) => {
@@ -539,6 +578,7 @@ describe.skipIf(!up)("signed webhook -> secret scan", () => {
       await stack.deliver();
       await settled(A, "completed");
       expect((await scan(A)).attempts).toBe(1);
+      expect(await deliveryOutcome((await scan(A)).delivery_id)).toBe("posted");
       expect(github.count("/files")).toBe(1);
       expect(github.comments).toHaveLength(1);
     });
@@ -593,4 +633,30 @@ describe.skipIf(!up)("signed webhook -> secret scan", () => {
     expect(rows[0].warning_outcome).toBe("skipped"); // the legacy column still describes the webhook worker only
     expect(await deliveryOutcome(id)).toBe("posted");
   });
+});
+
+// Keep the oldest batch pending, as BullMQ does when delayed jobs already exist.
+it("rotates recovery past 500 delayed jobs and wraps around", async () => {
+  const db = new pg.Pool({ connectionString: env.DATABASE_URL });
+  const client = await db.connect();
+  try {
+    await client.query("BEGIN");
+    await client.query(`INSERT INTO secret_scans
+      (repository_github_id, pull_request_number, head_sha, installation_id, delivery_id)
+      SELECT $1, n, $2, $3, n::text FROM generate_series(1, 501) n`, [REPO.id, A, INSTALLATION]);
+    const seen: number[] = [];
+    const dispatcher = createScanDispatcher(client, {
+      async add(job) { seen.push(job.number); }, async close() {},
+    });
+    await dispatcher.recover();
+    expect(seen).toHaveLength(500);
+    await dispatcher.dispatch("10");
+    await dispatcher.recover();
+    await dispatcher.recover();
+    expect(seen.slice(500, 503)).toEqual([10, 501, 1]);
+  } finally {
+    await client.query("ROLLBACK");
+    client.release();
+    await db.end();
+  }
 });

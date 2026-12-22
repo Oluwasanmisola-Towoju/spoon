@@ -318,6 +318,9 @@ describe.skipIf(!up)("queue -> worker -> database", () => {
     };
     try {
       await check({ headRef: "topic" });
+      // Both names redact to the same string, but only an actual match is eligible.
+      const prefix = "gh" + "p_";
+      await check({ headRef: prefix + "a".repeat(36), defaultBranch: prefix + "b".repeat(36) });
       await check({ fromFork: false });
       await check({ action: "edited" });
       expect(requests).toEqual([]);
@@ -328,7 +331,7 @@ describe.skipIf(!up)("queue -> worker -> database", () => {
       await check({ headRef: "trunk", defaultBranch: "trunk", number: 13, prId: 7300013 });
       expect(posted).toHaveLength(1);
       expect(posted[0]).toContain(MAIN_BRANCH_MARKER);
-      expect(posted[0]).toContain("create a new branch from `trunk`");
+      expect(posted[0]).toContain("create a new branch from the default branch");
       const comments = "/repositories/7000001/issues/11/comments";
       expect(requests).toEqual([`GET ${comments}`, `POST ${comments}`, "GET /repositories/7000001/issues/13/comments"]);
     } finally {

@@ -54,6 +54,10 @@ describe("POST /webhooks/github", () => {
       await pool.query("INSERT INTO webhook_deliveries (delivery_id, event, processed_at, outcome) VALUES ($1, 'repository', now(), 'ignored')", [id]);
       const res = await app.inject(request({ id, event: "repository", body: { repository: { id: repo, private: true } } }));
       expect(res.statusCode).toBeLessThan(300);
+      // A second redelivery must preserve the repaired outcome without processing stats again.
+      await app.inject(request({ id, event: "repository", body: { repository: { id: repo, private: true } } }));
+      const repaired = await pool.query("SELECT outcome FROM webhook_deliveries WHERE delivery_id = $1", [id]);
+      expect(repaired.rows[0].outcome).toBe("disabled private widget");
       expect((await app.inject("/widget/legacy/privacy.svg")).statusCode).toBe(404);
     } finally {
       await app.close();
@@ -73,6 +77,9 @@ describe("POST /webhooks/github", () => {
       expect(queued[0].payload).toMatchObject({ pull_request: { id: event.pull_request.id, title: "[redacted]" } });
       expect(JSON.stringify(queued).includes(title)).toBe(false);
       expect(JSON.stringify(queued)).not.toContain("private excerpt");
+      const ordinary = pullRequestEvent({ headRef: "private-topic", defaultBranch: "private-default" });
+      await app.inject(request({ id: "route-test-refs", event: "pull_request", body: ordinary }));
+      expect(JSON.stringify(queued[1])).not.toContain("private-");
     } finally {
       await app.close();
     }

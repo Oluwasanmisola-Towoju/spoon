@@ -21,8 +21,9 @@ const payloadSchema = z.object({
     merged: z.boolean().optional(),
     user: z.object({ login: z.string() }).nullable(),
     head: z.object({
-      ref: z.string(),
-      repo: z.object({ id: z.number(), default_branch: z.string() }).nullable(),
+      fromDefaultBranch: z.boolean().optional(),
+      ref: z.string().optional(),
+      repo: z.object({ id: z.number(), default_branch: z.string().optional() }).nullable(),
     }),
     base: z.object({
       repo: z.object({ id: z.number(), name: z.string(), owner: z.object({ login: z.string() }) }),
@@ -36,9 +37,8 @@ export interface PullRequestFacts {
   author: string | null;
   owner: string; // the repository being contributed *to*
   repo: string;
-  headRef: string; // the contributor's source branch
+  fromDefaultBranch: boolean;
   headRepoId: number | null;
-  headRepoDefaultBranch: string | null;
   baseRepoId: number;
 }
 
@@ -102,26 +102,21 @@ export function isFromDefaultBranch(facts: PullRequestFacts): boolean {
   return (
     facts.headRepoId !== null &&
     facts.headRepoId !== facts.baseRepoId && // really a fork, not a branch in the same repo
-    facts.headRepoDefaultBranch !== null &&
-    facts.headRef === facts.headRepoDefaultBranch
+    facts.fromDefaultBranch
   );
 }
 
 // The comment text. Friendly, with a concrete way out that keeps their work.
 export function mainBranchComment(facts: PullRequestFacts): string {
   const mention = facts.author ? ` @${facts.author}` : "";
-  // A branch can contain backticks. Use a delimiter longer than any run in its name.
-  const delimiter = "`".repeat(1 + Math.max(0, ...(facts.headRef.match(/`+/g) ?? []).map((run) => run.length)));
-  const padding = facts.headRef.startsWith("`") || facts.headRef.endsWith("`") ? " " : "";
-  const branch = `${delimiter}${padding}${facts.headRef}${padding}${delimiter}`;
   return `${MAIN_BRANCH_MARKER}
 Hi${mention}, thanks for the contribution! One small heads-up from Spoon.
 
-This pull request comes from your fork's ${branch} branch. That works, but it tends to cause trouble later: anything you push to ${branch} joins this pull request, and your fork gets harder to keep in sync with this repository.
+This pull request comes from your fork's default branch. That works, but it tends to cause trouble later: anything you push to it joins this pull request, and your fork gets harder to keep in sync with this repository.
 
 If you'd like to avoid that, you can move the work to its own branch:
 
-1. In your fork, create a new branch from ${branch} (for example \`my-change\`).
+1. In your fork, create a new branch from the default branch (for example \`my-change\`).
 2. Open a new pull request from that branch.
 3. Close this one.
 
@@ -146,9 +141,10 @@ export function extractFacts(payload: unknown) {
       author: pr.user?.login ?? null,
       owner: pr.base.repo.owner.login,
       repo: pr.base.repo.name,
-      headRef: pr.head.ref,
+      // Older queued jobs carry names. A pair of placeholders proves nothing.
+      fromDefaultBranch: pr.head.fromDefaultBranch ??
+        (!!pr.head.ref && pr.head.ref !== "[redacted]" && pr.head.ref === pr.head.repo?.default_branch),
       headRepoId: pr.head.repo?.id ?? null,
-      headRepoDefaultBranch: pr.head.repo?.default_branch ?? null,
       baseRepoId: pr.base.repo.id,
     },
   };

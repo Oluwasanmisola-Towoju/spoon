@@ -2,7 +2,7 @@ import pg from "pg";
 import { beforeAll, afterAll, afterEach, describe, it, expect } from "vitest";
 import { env } from "../src/config/env.js";
 import { migrate } from "../src/db/migrate.js";
-import { PermanentWebhookError, processWebhook } from "../src/services/webhook-handlers.js";
+import { PermanentWebhookError, processWebhook, webhookJobPayload } from "../src/services/webhook-handlers.js";
 import { getWidgetData, getPublicWidgetSvg } from "../src/services/widget-data.js";
 import { DEMO_REPO, forkEvent, pullRequestEvent } from "./fixtures/webhook.js";
 
@@ -32,9 +32,23 @@ async function run(event: string, payload: unknown) {
 }
 
 const prState = async () =>
-  (await pool.query("SELECT state, merged_at, title FROM pull_requests WHERE github_id = 7300001")).rows[0];
+  (await pool.query("SELECT state, merged_at, title, forker_id FROM pull_requests WHERE github_id = 7300001")).rows[0];
 
 describe("fork events", () => {
+  it("preserves separate repositories when both names require redaction", async () => {
+    const first = { ...DEMO_REPO, name: "gh" + "p_" + "a".repeat(36) };
+    const second = { ...DEMO_REPO, id: 7499882, name: "gh" + "p_" + "b".repeat(36) };
+    try {
+      await run("fork", webhookJobPayload("fork", forkEvent({ repo: first })));
+      await run("pull_request", webhookJobPayload("pull_request", pullRequestEvent({ repo: second })));
+      const rows = await pool.query("SELECT name FROM repositories WHERE github_id = ANY($1)", [[first.id, second.id]]);
+      expect(rows.rowCount).toBe(2);
+      expect(rows.rows.some(row => row.name === first.name || row.name === second.name)).toBe(false);
+    } finally {
+      await pool.query("DELETE FROM repositories WHERE github_id = $1", [second.id]);
+    }
+  });
+
   it("records a queued delivery even if the receiver did not retain its row", async () => {
     const job = { deliveryId: "handler-test-no-row", event: "fork", payload: forkEvent() };
     await processWebhook(pool, job);
@@ -117,7 +131,10 @@ describe("pull_request events", () => {
   it("credits the known author from a delayed opening after a deleted-author merge", async () => {
     await run("fork", forkEvent());
     await run("pull_request", pullRequestEvent({ action: "closed", merged: true, deletedAuthor: true }));
-    await run("pull_request", pullRequestEvent({ title: "older opening", updatedAt: "2026-03-01T00:00:00Z" }));
+    expect((await prState()).forker_id).toBeNull();
+    const delayed = pullRequestEvent({ title: "older opening", updatedAt: "2026-03-01T00:00:00Z" });
+    await run("pull_request", webhookJobPayload("pull_request", delayed));
+    expect((await prState()).forker_id).not.toBeNull();
     const widget = await getWidgetData(pool, DEMO_REPO.owner, DEMO_REPO.name);
     expect(widget?.topForkers[0]).toEqual({ login: "new-forker", mergedPrCount: 1 });
     expect(await prState()).toMatchObject({ state: "merged", title: "Add a feature" });

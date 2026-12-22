@@ -62,6 +62,7 @@ export interface PullRequestPatches {
 export interface LivePullRequest {
     open: boolean;
     headSha: string;
+    baseSha: string;
     changedFiles: number;
     private: boolean; // visibility of the repository receiving the PR
 }

@@ -24,7 +24,7 @@ type Eligibility =
     | { kind: "eligible"; live: LivePullRequest }
     | { kind: "disabled" }
     | { kind: "blocked"; detail: string }
-    | { kind: "outdated"; detail: string; liveHead?: string };
+    | { kind: "outdated"; detail: string; live?: LivePullRequest };
 
 async function checkEligibility(api: ScanClient, scan: PendingScan, enabled: () => boolean): Promise<Eligibility> {
     const access = await api.getAccess();
@@ -34,7 +34,7 @@ async function checkEligibility(api: ScanClient, scan: PendingScan, enabled: () 
     const live = await api.getPullRequest(scan.repositoryId, scan.number);
     if (live.private) return { kind: "blocked", detail: "repository is private" };
     if (!live.open) return { kind: "outdated", detail: "pull request is not open" };
-    if (live.headSha !== scan.headSha) return { kind: "outdated", detail: "pull request head changed", liveHead: live.headSha };
+    if (live.headSha !== scan.headSha) return { kind: "outdated", detail: "pull request head changed", live };
     // Recheck the switch last, so disabling the feature always prevents the write that follows.
     return enabled() ? { kind: "eligible", live } : { kind: "disabled" };
 }
@@ -73,9 +73,9 @@ export async function runSecretScan({ db, apiFor, enabled }: SecretScanDependenc
         if (state.kind === "blocked") return close("blocked", state.detail);
         // GitHub's API can briefly trail its webhooks, so look twice before dropping a head.
         if (attempt < 2) return retry;
-        if (state.liveHead) await requestScan(db, { ...job, headSha: state.liveHead }, scan.installationId);
+        if (state.live) await requestScan(db, { ...job, headSha: state.live.headSha }, scan.installationId, undefined, state.live.baseSha);
         const outcome = await close("superseded", state.detail);
-        return outcome.retry ? outcome : { retry: false, followUp: state.liveHead !== undefined };
+        return outcome.retry ? outcome : { retry: false, followUp: state.live !== undefined };
     };
 
     try {
@@ -103,22 +103,26 @@ export async function runSecretScan({ db, apiFor, enabled }: SecretScanDependenc
             // The patches describe whatever head was live, so confirm it right before any write.
             const after = await checkEligibility(api, scan, enabled);
             let advisory: AdvisoryResult | undefined;
-            let movedTo: string | undefined;
+            let movedTo: LivePullRequest | undefined;
             if (after.kind === "eligible") {
+                // A retarget can change the diff without changing the contributor's commit.
+                if (after.live.baseSha !== before.live.baseSha) throw new Error("PR comparison changed");
                 // Probe the same transaction after network waits. A lost connection released its lock.
                 const verifyLock = async () => { await client.query("SELECT 1"); };
                 await verifyLock();
                 advisory = await applyAdvisory(db, api, scan, plan, verifyLock);
                 if (advisory.outcome !== "failed") {
-                    await report(advisory.outcome, advisory.detail, client);
-                    await completeScan(client, scan, result, advisory.detail);
+                    const owner = await completeScan(client, scan, result, advisory.detail, before.live.baseSha);
+                    if (owner) await recordDeliveryWarning(client, owner, "secret-scan", advisory.outcome, advisory.detail);
                 }
                 // A push during the write may have left an outdated comment, so scan that head next.
                 if (advisory.wrote) {
                     const live = await api.getPullRequest(scan.repositoryId, scan.number);
-                    if (live.open && live.headSha !== scan.headSha) movedTo = live.headSha;
+                    if (live.open && live.headSha !== scan.headSha) movedTo = live;
+                    // Roll back completion and reconcile the durable comment claim on retry.
+                    else if (live.open && live.baseSha !== before.live.baseSha) throw new Error("PR comparison changed");
                 }
-                if (movedTo) await requestScan(client, { ...job, headSha: movedTo }, scan.installationId);
+                if (movedTo) await requestScan(client, { ...job, headSha: movedTo.headSha }, scan.installationId, undefined, movedTo.baseSha);
             }
             await client.query("COMMIT");
             if (after.kind !== "eligible") return await stop(after);
