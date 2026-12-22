@@ -143,8 +143,6 @@ Find the warning by repository GitHub ID, PR number and exact hidden marker in
 `pull_request_warnings`. After repairing permissions for a rejected POST, run
 `SELECT recover_pr_warning(123, 42, '<!-- spoon:pr-from-default-branch -->', 'permission-repaired');`
 with the affected warning's identifiers. A true result releases that warning.
-Retry the retained failed delivery job using BullMQ's `Job.retry()`, or process
-a new eligible delivery. Both paths check the GitHub marker before sending.
 
 For an unconfirmed POST, first stop and drain workers that could still dispatch
 it. Check GitHub and the original request trace. A missing marker alone is
@@ -152,7 +150,30 @@ insufficient evidence. Use the same function with `confirmed-unsent` only when
 independent evidence proves the request never went out. Otherwise keep the
 claim for read-only marker reconciliation. A confirmed posted claim stays final.
 
-On a rolling upgrade, stop legacy consumers before enabling the new public
-origin. Run the migrations and replace the webhook receiver and workers.
-Redeliver any private-repository deliveries acknowledged by a legacy worker
-during cutover. The signed receiver applies revocation before acknowledgement.
+After a safe release, restart work according to the advisory type.
+
+- **Default branch or unavailable source** — Retry the retained failed webhook
+  job with BullMQ's `Job.retry()` or process a new eligible delivery.
+- **Secret scan** — With scanning enabled, push a new commit or reopen the PR.
+  Releasing the claim leaves a terminal scan closed. Retrying the webhook skips
+  committed ingestion, and recovery only queues pending scans. Verify that a
+  fresh scan completes in `secret_scans`.
+
+### Webhook queue upgrades and rollbacks
+
+Filtered webhook jobs use `github-webhooks-v2`, even with scanning disabled.
+Legacy workers on `github-webhooks` require raw branch names and cannot safely
+process these jobs.
+
+1. For an upgrade, stop the old receiver and drain `github-webhooks` with workers
+   compatible with its payloads. If filtered jobs already entered that queue,
+   use the filtered-payload release that still listens there. Stop those workers,
+   run migrations, then start the v2 workers and receiver.
+2. For rollback, stop the v2 receiver first. Keep compatible workers running
+   until waiting, active and delayed v2 jobs finish. Resolve failed jobs with
+   compatible workers before retiring them. If draining must wait, preserve the
+   queue and resume it with v2 workers. Never copy filtered jobs to the legacy
+   queue or rely on redelivery of acknowledged IDs.
+3. Start the matching legacy workers and receiver together. Redeliver any
+   private-repository deliveries acknowledged by a legacy worker during
+   cutover to the upgraded receiver so it can repair widget visibility.

@@ -35,6 +35,37 @@ const prState = async () =>
   (await pool.query("SELECT state, merged_at, title, forker_id FROM pull_requests WHERE github_id = 7300001")).rows[0];
 
 describe("fork events", () => {
+  it.each(["fork", "pull_request"])("keeps the synced slug and reclaims it on a filtered %s", async event => {
+    const name = "gh" + "p_" + "a".repeat(36);
+    const successor = 7499883;
+    const deliver = async (id: number) => {
+      const repo = { ...DEMO_REPO, id, name };
+      const job = webhookJobPayload(event, event === "fork" ? forkEvent({ repo }) : pullRequestEvent({ repo }));
+      expect(JSON.stringify(job).includes(name)).toBe(false);
+      await run(event, job);
+    };
+    try {
+      // A verified public sync has already enabled the card under its canonical name.
+      await pool.query("INSERT INTO repositories (github_id, owner, name, widget_enabled) VALUES ($1,$2,$3,TRUE)",
+        [DEMO_REPO.id, DEMO_REPO.owner, name]);
+      await deliver(DEMO_REPO.id);
+      expect(Boolean(await getWidgetData(pool, DEMO_REPO.owner, name))).toBe(true);
+      await deliver(successor);
+      expect(Boolean(await getWidgetData(pool, DEMO_REPO.owner, name))).toBe(false);
+      expect((await pool.query("SELECT 1 FROM repositories WHERE github_id = $1", [DEMO_REPO.id])).rowCount).toBe(0);
+    } finally {
+      await pool.query("DELETE FROM repositories WHERE github_id = $1", [successor]);
+    }
+  });
+
+  it("retires the former widget URL when the same repository moves to a filtered slug", async () => {
+    await run("fork", forkEvent());
+    await pool.query("UPDATE repositories SET widget_enabled = TRUE WHERE github_id = $1", [DEMO_REPO.id]);
+    const repo = { ...DEMO_REPO, name: "gh" + "p_" + "b".repeat(36) };
+    await run("fork", webhookJobPayload("fork", forkEvent({ repo })));
+    expect(await getWidgetData(pool, DEMO_REPO.owner, DEMO_REPO.name)).toBeNull();
+  });
+
   it("preserves separate repositories when both names require redaction", async () => {
     const first = { ...DEMO_REPO, name: "gh" + "p_" + "a".repeat(36) };
     const second = { ...DEMO_REPO, id: 7499882, name: "gh" + "p_" + "b".repeat(36) };

@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { resemblesCredential } from "./secret-scanner.js";
 import type pg from "pg";
 import { z } from "zod";
@@ -24,6 +25,7 @@ const userSchema = z.object({
 });
 
 const repositorySchema = z.object({
+  slugDigest: z.string().regex(/^[a-f0-9]{64}$/).optional().catch(undefined),
   id: z.number().int(),
   name: z.string(),
   owner: z.object({ login: z.string() }),
@@ -91,6 +93,14 @@ export function webhookJobPayload(event: string, payload: unknown): unknown {
   const parsed = (event === "pull_request" ? prJobSchema : forkEventSchema).safeParse(payload);
   if (!parsed.success) return {};
 
+  // Only the receiver may supply this identity. A filtered job can match a synced
+  // slug without putting the original name in Redis.
+  const repo = parsed.data.repository;
+  delete repo.slugDigest;
+  if (resemblesCredential(repo.owner.login) || resemblesCredential(repo.name)) {
+    repo.slugDigest = createHash("sha256").update(`${repo.owner.login}/${repo.name}`.toLowerCase()).digest("hex");
+  }
+
   // Redact credential-shaped metadata before it can reach Redis, stats or branch advisories.
   return JSON.parse(JSON.stringify(parsed.data, (_key, value) =>
     typeof value === "string" && resemblesCredential(value) ? "[redacted]" : value));
@@ -116,6 +126,7 @@ async function handleFork(client: pg.PoolClient, payload: unknown): Promise<stri
     id: event.repository.id,
     owner: event.repository.owner.login,
     name: event.repository.name,
+    slugDigest: event.repository.slugDigest,
     forksCount: event.repository.forks_count,
     forksCountObservedAt: event.forkee.created_at,
   });
@@ -150,6 +161,7 @@ async function handlePullRequest(client: pg.PoolClient, payload: unknown): Promi
     id: event.repository.id,
     owner: event.repository.owner.login,
     name: event.repository.name,
+    slugDigest: event.repository.slugDigest,
   });
   // Keep a closure with a deleted author so a delayed open event cannot trigger a warning.
   const forkerId = pr.user ? await upsertForker(client, {

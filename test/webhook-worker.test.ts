@@ -108,6 +108,32 @@ describe.skipIf(!up)("queue -> worker -> database", () => {
     await pool.end();
   });
 
+  it("keeps filtered PR jobs out of the legacy worker queue", async () => {
+    const producer = createWebhookQueue(env.REDIS_URL);
+    const app = await buildApp({ enqueueWebHook: producer.add, webhookSecret: secret });
+    const connection = createRedisConnection(env.REDIS_URL);
+    const legacy = new Queue("github-webhooks", { connection });
+    const current = new Queue("github-webhooks-v2", { connection });
+    try {
+      for (const deletedFork of [false, true]) {
+        const { id, response } = await deliver(app, "pull_request", appPullRequest({ deletedFork }));
+        const oldJob = await legacy.getJob(id);
+        const newJob = await current.getJob(id);
+        await oldJob?.remove();
+        await newJob?.remove();
+        expect(response.statusCode).toBe(202);
+        expect(Boolean(oldJob)).toBe(false);
+        expect(Boolean(newJob)).toBe(true);
+      }
+    } finally {
+      await app.close();
+      await producer.close();
+      await legacy.close();
+      await current.close();
+      connection.disconnect();
+    }
+  });
+
   it("processes a queued fork event and records the outcome", async () => {
     const deliveryId = `worker-test-${randomUUID()}`;
     await pool.query("INSERT INTO webhook_deliveries (delivery_id, event) VALUES ($1, 'fork')", [deliveryId]);

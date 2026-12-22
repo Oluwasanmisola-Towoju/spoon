@@ -23,6 +23,7 @@ export interface RepoRecord {
     id: number;  // GH's id for the repo
     owner: string;
     name: string;
+    slugDigest?: string;
     forksCount?: number | null;
     forksCountObservedAt?: string;
 }
@@ -77,17 +78,27 @@ export async function recordPrivateRepository(client: pg.PoolClient, githubId: n
 // insert or update a repo and return the internal id for it
 // decided to store it here instead of copy pasting it into the REST sync and webhandlers
 export async function upsertRepository(db: Queryable, repo: RepoRecord): Promise<string> {
-    // Old and new webhook jobs may carry placeholders. Scope them to the GitHub ID
-    // before reclaiming a slug, so one redacted repository cannot delete another.
-    if (repo.name === "[redacted]" || repo.owner === "[redacted]") {
+    // A redacted job can retire the old owner of a synced slug without copying
+    // that name into a new row. Legacy jobs lack a digest and cannot prove reuse.
+    const filtered = repo.name === "[redacted]" || repo.owner === "[redacted]";
+    if (filtered) {
+        if (repo.slugDigest) {
+            await db.query(
+                `DELETE FROM repositories WHERE github_id <> $1
+                 AND ($2 = '[redacted]' OR lower(owner) = lower($2))
+                 AND sha256(convert_to(lower(owner || '/' || name), 'UTF8')) = decode($3, 'hex')`,
+                [repo.id, repo.owner, repo.slugDigest],
+            );
+        }
         repo = { ...repo, name: `[redacted-${repo.id}]` };
+    } else {
+        // A real slug can be reclaimed directly. Deletion cascades to the old repository's stats.
+        await db.query(
+            `DELETE FROM repositories
+             WHERE lower(owner) = lower($1) AND lower(name) = lower($2) AND github_id <> $3`,
+            [repo.owner, repo.name, repo.id]
+        );
     }
-    // handles a repo deleted or name being reused, ON DELETE CASCADE removes its children
-    await db.query(
-    `DELETE FROM repositories
-        WHERE lower(owner) = lower($1) AND lower(name) = lower($2) AND github_id <> $3`,
-    [repo.owner, repo.name, repo.id]
-    );
 
     // Keep a newer total. Without timestamps to order two snapshots, preserve the higher count.
     // Incrementing the revision in this transaction publishes the updated rows to both themes.
@@ -95,8 +106,14 @@ export async function upsertRepository(db: Queryable, repo: RepoRecord): Promise
     `INSERT INTO repositories (github_id, owner, name, forks_count, forks_count_observed_at)
         VALUES ($1, $2, $3, $4, date_trunc('second', $5::timestamptz))
         ON CONFLICT (github_id) DO UPDATE SET
-        owner = EXCLUDED.owner,
-        name = EXCLUDED.name,
+        -- Keep a synced address unless the digest proves the repository moved.
+        (owner, name) = (
+            SELECT CASE WHEN keep_slug THEN repositories.owner ELSE EXCLUDED.owner END,
+                   CASE WHEN keep_slug THEN repositories.name ELSE EXCLUDED.name END
+            FROM (SELECT $6::boolean AND ($7::text IS NULL OR
+                sha256(convert_to(lower(repositories.owner || '/' || repositories.name), 'UTF8')) = decode($7, 'hex')
+            ) AS keep_slug) decision
+        ),
         forks_count = CASE
             WHEN EXCLUDED.forks_count IS NULL
                 OR EXCLUDED.forks_count_observed_at < date_trunc('second', repositories.forks_count_observed_at) THEN repositories.forks_count
@@ -109,7 +126,7 @@ export async function upsertRepository(db: Queryable, repo: RepoRecord): Promise
         widget_revision = repositories.widget_revision + 1,
         updated_at = now()
         RETURNING id`,
-    [repo.id, repo.owner, repo.name, repo.forksCount ?? null, repo.forksCount == null ? null : repo.forksCountObservedAt ?? null]
+    [repo.id, repo.owner, repo.name, repo.forksCount ?? null, repo.forksCount == null ? null : repo.forksCountObservedAt ?? null, filtered, repo.slugDigest ?? null]
     );
     return result.rows[0].id;
 }

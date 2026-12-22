@@ -2,7 +2,8 @@ import { Queue } from "bullmq";
 import { Redis } from "ioredis";
 import type { WebhookJob } from "../types/webhook.js";
 
-export const WEBHOOK_QUEUE_NAME = "github-webhooks";
+// Legacy workers require raw branch names and would silently skip filtered advisories.
+export const WEBHOOK_QUEUE_NAME = "github-webhooks-v2";
 
 export interface WebhookQueue {
     add(job: WebhookJob): Promise<void>;
