@@ -86,7 +86,7 @@ Off by default. With `SECRET_SCANNING_ENABLED=true` and a configured GitHub App,
 
 - It matches known credential formats only and never tests whether one works.
 - Source and matched values stay in memory. PostgreSQL keeps identifiers, status and counts in `secret_scans`, and Redis jobs carry identifiers only.
-- One scan reads at most 500 files and 5 MiB of patches. The comment says when files were skipped, and shows at most 20 findings.
+- One scan examines at most 500 files and 5 MiB of patches. GitHub returns whole pages, so the last response can exceed the remaining budget. Added lines longer than 512 Ki UTF-16 code units are skipped and count as incomplete coverage. The comment says when files were skipped, and shows at most 20 findings.
 - A clean scan posts nothing. It also leaves an existing comment unchanged, because resolving advisories is not built yet. A deleted comment is not posted again.
 - Set the switch to `false` and restart the worker to stop. Existing comments stay, and unfinished scans wait in PostgreSQL.
 

@@ -1,3 +1,4 @@
+import { resemblesCredential } from "./secret-scanner.js";
 import type pg from "pg";
 import { z } from "zod";
 import type { WebhookJob } from "../types/webhook.js";
@@ -61,6 +62,34 @@ const pullRequestEventSchema = z.object({
   }),
   repository: repositorySchema,
 });
+
+// Retain only fields consumed by ingestion, advisory checks and scan dispatch.
+// In particular, PR descriptions and edited text can contain entire source patches.
+const prJobSchema = pullRequestEventSchema.extend({
+  installation: z.object({ id: z.number().int() }).nullish(),
+  pull_request: pullRequestEventSchema.shape.pull_request.extend({
+    merged: z.boolean().optional(),
+    head: z.object({
+      ref: z.string().optional(),
+      sha: z.string().optional(),
+      repo: z.object({ id: z.number().int(), default_branch: z.string().optional() }).nullable(),
+    }),
+    base: z.object({ repo: repositorySchema.pick({ id: true }).extend({
+      name: z.string().optional(), owner: repositorySchema.shape.owner.optional(),
+    }) }),
+  }),
+});
+
+export function webhookJobPayload(event: string, payload: unknown): unknown {
+  // A malformed event still reaches the worker for permanent failure accounting.
+  if (event !== "pull_request" && event !== "fork") return {};
+  const parsed = (event === "pull_request" ? prJobSchema : forkEventSchema).safeParse(payload);
+  if (!parsed.success) return {};
+
+  // Redact credential-shaped metadata before it can reach Redis, stats or branch advisories.
+  return JSON.parse(JSON.stringify(parsed.data, (_key, value) =>
+    typeof value === "string" && resemblesCredential(value) ? "[redacted]" : value));
+}
 
 // only these actions can change what we store about a PR. Others (labeled,
 // assigned, review_requested, ...) are ignored so the queue stays cheap.

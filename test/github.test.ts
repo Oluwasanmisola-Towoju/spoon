@@ -146,6 +146,26 @@ describe("listPatches", () => {
   let requested: number[] = [];
   beforeEach(() => { requested = []; });
 
+  it("rejects invalid live identifiers before scheduling a follow-up", async () => {
+    const reader = createPullRequestReader(fakeOctokit(() => ({ body: {
+      state: "open", head: { sha: "invalid" }, changed_files: 1, base: { repo: { private: false } },
+    } })));
+    await expect(reader.getPullRequest(42, 7)).rejects.toThrow("unexpected response");
+  });
+
+  it("bounds oversized pages and stops fetching at the byte limit", async () => {
+    const oversized = await createPullRequestReader(pages(1, 101)).listPatches(42, 7, live(101));
+    expect(oversized.files).toHaveLength(100);
+    expect(oversized.moreFiles).toBe(true);
+    let calls = 0;
+    const reader = createPullRequestReader(fakeOctokit(() => {
+      calls++;
+      return { body: [file({ patch: "x".repeat(5 * MIB) })], headers: nextLink(2) };
+    }));
+    expect((await reader.listPatches(42, 7, live(2))).moreFiles).toBe(true);
+    expect(calls).toBe(1);
+  });
+
   it("reads exactly five full pages and reports complete coverage", async () => {
     const result = await createPullRequestReader(pages(5, 100)).listPatches(42, 7, live());
     expect(requested).toEqual([1, 2, 3, 4, 5]);

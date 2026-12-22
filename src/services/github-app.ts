@@ -26,7 +26,7 @@ export function createBotLoginLookup(app: Octokit): () => Promise<string> {
     let botLogin: string | undefined;
     return async () => {
         if (botLogin) return botLogin;
-        const { data } = await app.rest.apps.getAuthenticated();
+        const { data } = await app.rest.apps.getAuthenticated({ request: { signal: AbortSignal.timeout(10_000) } });
         if (!data?.slug) throw new Error("GitHub App slug unavailable");
         botLogin = `${data.slug}[bot]`;
         return botLogin;
@@ -66,6 +66,8 @@ export function createPrCommentApi(octokit: Octokit, appId: number, getBotLogin:
                         repositoryId, number, per_page: 100, ...(page > 1 && { page }),
                         request: { redirect: "error", signal: AbortSignal.timeout(10_000) },
                     });
+                    // A malformed response cannot establish that posting is safe.
+                    if (!Array.isArray(data)) throw new Error("Invalid comment listing");
                     for (const comment of data) {
                         if (!comment.body?.includes(marker)) continue;
                         const authorApp = comment.performed_via_github_app;
@@ -85,7 +87,7 @@ export function createPrCommentApi(octokit: Octokit, appId: number, getBotLogin:
                 const { data } = await octokit.request("POST /repositories/{repositoryId}/issues/{number}/comments", {
                     repositoryId, number, body, request: { redirect: "error", signal: AbortSignal.timeout(10_000) },
                 });
-                return data?.id;
+                return Number.isSafeInteger(data?.id) && data.id > 0 ? data.id : undefined;
             } catch (error) {
                 throwCommentError(error);
             }

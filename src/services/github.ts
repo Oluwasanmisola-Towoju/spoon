@@ -1,7 +1,9 @@
+import { headShaSchema } from "../types/secret-scan.js";
 import { Octokit }  from "@octokit/rest";
 import { z } from "zod";
 import type {
     Fetched,
+    InstallationAccess,
     GitHubClient,
     GitHubFork,
     GitHubPullRequest,
@@ -187,8 +189,8 @@ const filesSchema = z.array(z.object({
 
 const livePullRequestSchema = z.object({
     state: z.string(),
-    head: z.object({ sha: z.string() }),
-    changed_files: z.number().int(),
+    head: z.object({ sha: headShaSchema }),
+    changed_files: z.number().int().nonnegative(),
     base: z.object({ repo: z.object({ private: z.boolean() }) }),
 });
 
@@ -224,7 +226,9 @@ export function createPullRequestReader(octokit: Octokit): PullRequestReader {
                 const { data, headers } = await get("/repositories/{repositoryId}/pulls/{number}/files", {
                     repositoryId, number, per_page: PER_PAGE, page,
                 });
-                for (const file of parseResponse(filesSchema, data)) {
+                // Enforce our own limits even if the server ignores per_page.
+                const oversized = Array.isArray(data) && data.length > PER_PAGE;
+                for (const file of parseResponse(filesSchema, oversized ? data.slice(0, PER_PAGE) : data)) {
                     listed += 1;
                     // Files without added lines leave no gap, here and for pure renames below.
                     if (file.status === "removed" || file.status === "unchanged") continue;
@@ -245,7 +249,8 @@ export function createPullRequestReader(octokit: Octokit): PullRequestReader {
                 }
                 // GitHub announces a further page in the Link header.
                 result.moreFiles = /rel="next"/.test(headers.link ?? "");
-                if (!result.moreFiles) break;
+                if (oversized) result.moreFiles = true;
+                if (oversized || !result.moreFiles || bytesLeft === 0) break;
             }
             // An empty or deletion-only listing names no head, so at least its size must match the PR.
             if (!headConfirmed && !result.moreFiles && listed !== live.changedFiles) throw wrongHead();
@@ -254,4 +259,18 @@ export function createPullRequestReader(octokit: Octokit): PullRequestReader {
             return result;
         },
     };
+}
+
+const installationSchema = z.object({
+    suspended_at: z.string().nullish(),
+    permissions: z.object({ pull_requests: z.string().optional() }),
+});
+
+// Keep GitHub permission names and response diagnostics inside the adapter.
+export async function readInstallationAccess(app: Octokit, installationId: number): Promise<InstallationAccess> {
+    const { data } = await app.request("GET /app/installations/{installation_id}", {
+        installation_id: installationId, request: { redirect: "error", signal: AbortSignal.timeout(10_000) },
+    }).catch(throwCommentError);
+    const { suspended_at, permissions } = parseResponse(installationSchema, data);
+    return { suspended: Boolean(suspended_at), canWritePullRequests: permissions.pull_requests === "write" };
 }

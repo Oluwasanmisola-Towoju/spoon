@@ -1,7 +1,7 @@
 import type pg from "pg";
 import { z } from "zod";
 import type { SecretScanQueue } from "../queue/secret-scan-queue.js";
-import type { SecretScanJob } from "../types/secret-scan.js";
+import { headShaSchema, type SecretScanJob } from "../types/secret-scan.js";
 import { SECRET_ADVISORY_MARKER } from "./secret-advisory.js";
 import type { PullRequestScan } from "./secret-scanner.js";
 import type { Queryable } from "./store.js";
@@ -16,12 +16,12 @@ export interface PendingScan extends SecretScanJob {
 // Only these fields decide whether an event asks for a scan. Live state is checked later.
 const scanEventSchema = z.object({
     action: z.enum(["opened", "reopened", "synchronize"]),
-    installation: z.object({ id: z.number().int() }),
+    installation: z.object({ id: z.number().int().positive() }),
     pull_request: z.object({
-        number: z.number().int(),
+        number: z.number().int().positive(),
         state: z.literal("open"),
-        head: z.object({ sha: z.string().regex(/^[0-9a-f]{40,64}$/) }),
-        base: z.object({ repo: z.object({ id: z.number().int() }) }),
+        head: z.object({ sha: headShaSchema }),
+        base: z.object({ repo: z.object({ id: z.number().int().positive() }) }),
     }),
 });
 
@@ -39,7 +39,8 @@ export async function requestScan(db: Queryable, scan: SecretScanJob, installati
         `INSERT INTO secret_scans (repository_github_id, pull_request_number, head_sha, installation_id, delivery_id)
          VALUES ($1, $2, $3, $4, $5)
          ON CONFLICT (repository_github_id, pull_request_number, head_sha) DO UPDATE SET
-           status = 'pending', attempts = 0, requests = secret_scans.requests + 1, installation_id = EXCLUDED.installation_id,
+           status = 'pending', attempts = CASE WHEN secret_scans.status = 'pending' THEN secret_scans.attempts ELSE 0 END,
+           requests = secret_scans.requests + 1, installation_id = EXCLUDED.installation_id,
            delivery_id = COALESCE(EXCLUDED.delivery_id, secret_scans.delivery_id), detail = NULL, requested_at = now(), finished_at = NULL
          WHERE secret_scans.status IN ('superseded', 'blocked', 'failed')
             OR (secret_scans.status = 'pending' AND secret_scans.attempts > 0 AND EXCLUDED.delivery_id IS NOT NULL)
@@ -67,9 +68,10 @@ export async function loadPendingScan(db: Queryable, job: SecretScanJob): Promis
 export async function startAttempt(db: Queryable, scan: PendingScan): Promise<number> {
     const { rows } = await db.query<{ attempts: number }>(
         `UPDATE secret_scans SET attempts = attempts + 1
-         WHERE repository_github_id = $1 AND pull_request_number = $2 AND head_sha = $3 RETURNING attempts`, keyOf(scan),
+         WHERE repository_github_id = $1 AND pull_request_number = $2 AND head_sha = $3
+           AND status = 'pending' AND requests = $4 RETURNING attempts`, [...keyOf(scan), scan.requests],
     );
-    return rows[0].attempts;
+    return rows[0]?.attempts ?? 0;
 }
 
 // Close a scan without a result. Returns false when a newer event asked for the same head meanwhile.

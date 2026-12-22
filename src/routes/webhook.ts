@@ -1,5 +1,5 @@
 import type { FastifyPluginAsync } from "fastify";
-import { privateRepositorySchema, processWebhook } from "../services/webhook-handlers.js";
+import { privateRepositorySchema, processWebhook, webhookJobPayload } from "../services/webhook-handlers.js";
 import { verifySignature } from "../services/webhook-signature.js";
 
 interface WebhookRouteOptions {
@@ -91,7 +91,7 @@ const webhookRoutes: FastifyPluginAsync<WebhookRouteOptions> = async (app, { sec
     }
 
     // Persist the acknowledgement only after Redis has confirmed enqueueing.
-    await app.enqueueWebhook({ deliveryId, event, payload });
+    await app.enqueueWebhook({ deliveryId, event, payload: webhookJobPayload(event, payload) });
     await acceptReceipt(deliveryId);
 
     // 202 Accepted: "received, will be processed later". GitHub only waits

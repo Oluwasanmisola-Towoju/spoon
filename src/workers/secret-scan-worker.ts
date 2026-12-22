@@ -1,11 +1,11 @@
-import { Backoffs, DelayedError, Worker } from "bullmq";
+import { Backoffs, DelayedError, UnrecoverableError, Worker } from "bullmq";
 import type pg from "pg";
 import { createRedisConnection } from "../queue/connections.js";
 import { SECRET_SCAN_QUEUE_NAME } from "../queue/secret-scan-queue.js";
 import type { ScanClient } from "../services/scan-client.js";
 import { runSecretScan } from "../services/secret-scan.js";
 import type { ScanDispatcher } from "../services/secret-scan-store.js";
-import type { SecretScanJob } from "../types/secret-scan.js";
+import { scanJobSchema, type SecretScanJob } from "../types/secret-scan.js";
 
 interface SecretScanWorkerOptions {
     apiFor: (installationId: number) => ScanClient;
@@ -28,11 +28,16 @@ export function createSecretScanWorker(db: pg.Pool, redisUrl: string, options: S
     };
 
     const worker = new Worker<SecretScanJob>(options.queueName ?? SECRET_SCAN_QUEUE_NAME, async (job, token) => {
-        const outcome = await runSecretScan({ db, ...options }, job.data).catch(() => {
+        // Never attach validation details or the original payload to a durable failure.
+        const parsed = scanJobSchema.safeParse(job.data);
+        if (!parsed.success) throw new UnrecoverableError("Invalid secret scan job");
+        const outcome = await runSecretScan({ db, ...options }, parsed.data).catch(() => {
             // Replace the original error, because BullMQ stores failure messages in Redis.
             throw new Error("Secret scan could not reach its storage");
         });
         if (!outcome.retry) {
+            // PostgreSQL has closed this request. BullMQ must also see a terminal failure.
+            if (outcome.terminal) throw new UnrecoverableError("Secret scan blocked or exhausted");
             if (outcome.followUp) recover(); // start on the newer head right away
             return;
         }

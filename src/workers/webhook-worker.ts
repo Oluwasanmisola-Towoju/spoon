@@ -5,7 +5,7 @@ import { WEBHOOK_QUEUE_NAME } from "../queue/webhook-queue.js";
 import { PermanentWebhookError, processWebhook } from "../services/webhook-handlers.js";
 import { WarningProcessingError, type WarningResult } from "../services/pr-checks.js";
 import type { ScanDispatcher } from "../services/secret-scan-store.js";
-import { recordDeliveryWarning } from "../services/store.js";
+import { recordDeliveryWarning, withTransaction } from "../services/store.js";
 import type { WebhookJob } from "../types/webhook.js";
 import type { PullRequestChecker } from "../services/pr-checker.js";
 
@@ -23,13 +23,13 @@ export function createWebhookWorker(db: pg.Pool, redisUrl: string, options: Work
     const connection = createRedisConnection(redisUrl);
 
     // Keep the legacy summary columns and add a separate row for the advisory type that ran.
-    const recordOutcome = async (deliveryId: string, warning: string | undefined, status: string, detail: string) => {
-        await db.query(
+    const recordOutcome = async (deliveryId: string, warning: string | undefined, status: string, detail: string) => withTransaction(db, async (client) => {
+        await client.query(
             `UPDATE webhook_deliveries SET warning_outcome = $2, warning_detail = $3
              WHERE delivery_id = $1 AND warning_outcome IS DISTINCT FROM 'posted'`, [deliveryId, status, detail]
         );
-        if (warning) await recordDeliveryWarning(db, deliveryId, warning, status, detail);
-    };
+        if (warning) await recordDeliveryWarning(client, deliveryId, warning, status, detail);
+    });
 
     const worker = new Worker<WebhookJob>(
         options.queueName ?? WEBHOOK_QUEUE_NAME,

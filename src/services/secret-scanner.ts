@@ -45,8 +45,8 @@ export interface PatchScan {
     complete: boolean;
 }
 
-// Captures the old count, new start and new count, capped at nine digits to stay exact.
-const HUNK_HEADER = /^@@ -\d{1,9}(?:,(\d{1,9}))? \+(\d{1,9})(?:,(\d{1,9}))? @@/;
+// Captures both start positions and counts, capped at nine digits to stay exact.
+const HUNK_HEADER = /^@@ -(\d{1,9})(?:,(\d{1,9}))? \+(\d{1,9})(?:,(\d{1,9}))? @@(?: |$)/;
 
 export function scanPatch(path: string, patch: string): PatchScan {
     const findings: SecretFinding[] = [];
@@ -63,17 +63,17 @@ export function scanPatch(path: string, patch: string): PatchScan {
             const hunk = HUNK_HEADER.exec(text);
             // Arriving here while lines are still owed means the previous hunk was cut off.
             if (oldLeft > 0 || newLeft > 0) complete = false;
-            oldLeft = hunk ? Number(hunk[1] ?? 1) : 0;
-            newLine = hunk ? Number(hunk[2]) : 0;
-            newLeft = hunk ? Number(hunk[3] ?? 1) : 0;
+            oldLeft = hunk ? Number(hunk[2] ?? 1) : 0;
+            newLine = hunk ? Number(hunk[3]) : 0;
+            newLeft = hunk ? Number(hunk[4] ?? 1) : 0;
             // New-file lines start at one, so line zero is only valid for a pure deletion.
-            trusted = hunk !== null && (newLine > 0 || newLeft === 0);
+            trusted = hunk !== null && (Number(hunk[1]) > 0 || oldLeft === 0) && (newLine > 0 || newLeft === 0);
             if (!trusted) complete = false;
             continue;
         }
 
         // "\ No newline at end of file" is a note about the previous line, not a line.
-        if (text.startsWith("\\")) continue;
+        if (text === "\\ No newline at end of file") continue;
 
         const added = text.startsWith("+");
         const removed = text.startsWith("-");
@@ -92,6 +92,13 @@ export function scanPatch(path: string, patch: string): PatchScan {
 
         if (added) {
             addedLines += 1;
+            // Skip oversized lines without shifting subsequent locations or claiming full coverage.
+            if (text.length > 512 * 1024) {
+                complete = false;
+                newLine += 1;
+                newLeft -= 1;
+                continue;
+            }
             const content = text.slice(1);
             for (const { kind, loose, pattern } of RULES) {
                 // The loose check is much faster, so it rules out ordinary lines first.

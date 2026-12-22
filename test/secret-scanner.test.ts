@@ -83,6 +83,10 @@ describe("scanPatch", () => {
   });
 
   it.each([
+    ["a bogus annotation", "@@ -0,0 +1 @@\n\\ unknown\n+ok"],
+    ["an impossible old-file start", "@@ -0 +1 @@\n text"],
+    ["a malformed closing delimiter", "@@ -0,0 +1 @@@\n+ok"],
+    ["an oversized added line", "@@ -0,0 +1 @@\n+" + "x".repeat(1024 * 1024)],
     ["an empty patch", ""],
     ["text with no hunk header", `+${AWS_KEY}`],
     ["a hunk cut off before its last line", "@@ -1,1 +1,3 @@\n context\n+one"],
@@ -167,7 +171,7 @@ describe("credential rules", () => {
     ["npm environment name", "npm_config_registry_authentication_token_value"],
     ["OpenAI key without its marker", "sk" + "-proj-" + body(120)],
     ["token inside a longer identifier", "my" + "gh" + "p_" + body(36)],
-    ["generic password", 'password = "correct-horse-battery-staple"'],
+    ["generic password", `password = "${body(28)}"`],
   ])("ignores a %s", (_name, text) => {
     expect(scanLine(`const value = "${text}";`)).toEqual([]);
   });

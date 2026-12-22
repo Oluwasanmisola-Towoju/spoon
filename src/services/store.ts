@@ -3,6 +3,22 @@ import type pg from "pg";
 // anything that can run a query: a pool or a single client inside a transaction
 export type Queryable = Pick<pg.Pool, "query">;
 
+// Keep related outcome rows together, without holding a transaction across network requests.
+export async function withTransaction<T>(db: pg.Pool, write: (client: pg.PoolClient) => Promise<T>): Promise<T> {
+    const client = await db.connect();
+    try {
+        await client.query("BEGIN");
+        const result = await write(client);
+        await client.query("COMMIT");
+        return result;
+    } catch (error) {
+        await client.query("ROLLBACK").catch(() => console.error("[worker] outcome rollback failed"));
+        throw error;
+    } finally {
+        client.release();
+    }
+}
+
 export interface RepoRecord {
     id: number;  // GH's id for the repo
     owner: string;

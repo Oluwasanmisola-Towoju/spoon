@@ -27,25 +27,28 @@ export async function planAdvisory(db: pg.Pool, api: AdvisoryCommentApi, scan: P
          WHERE repository_github_id = $1 AND pull_request_number = $2 AND marker = $3`, claimKey(scan),
     );
     const state = rows[0]?.state;
-    const mayExist = state === "posted" || state === "sending";
 
     // Nothing found is never announced. Only a gap in coverage is worth adding to an existing advisory.
-    if (!result.findings.length && (result.complete || !mayExist)) {
-        return { action: "none", outcome: "skipped", detail: result.complete ? "no potential credentials found" : "incomplete scan found nothing to report" };
+    if (!result.findings.length && result.complete) {
+        return { action: "none", outcome: "skipped", detail: "no potential credentials found" };
     }
     if (state === "failed") return { action: "none", outcome: "failed", detail: "GitHub previously rejected the secret advisory" };
 
     const body = renderSecretAdvisory(result);
     const comment = await api.findComment(scan.repositoryId, scan.number, SECRET_ADVISORY_MARKER);
+    // Only a verified numeric ID may enter storage or an edit URL.
+    if (comment && (!Number.isSafeInteger(comment.id) || comment.id <= 0)) throw new Error("Invalid advisory ID");
     if (comment) return { action: comment.body === body ? "keep" : "update", comment, body };
     if (state === "sending") throw new UnconfirmedPostError();
     // Reposting after a deletion needs limits that do not exist yet, so respect the deletion.
     if (state === "posted") return { action: "none", outcome: "skipped", detail: "advisory comment is missing and was not recreated" };
+    // An untracked App comment may have existed, but a gap alone never warrants a POST.
+    if (!result.findings.length) return { action: "none", outcome: "skipped", detail: "incomplete scan found nothing to report" };
     return { action: "create", body };
 }
 
 // Carry out a plan while the caller holds this PR's lock.
-export async function applyAdvisory(db: pg.Pool, api: AdvisoryCommentApi, scan: PendingScan, plan: AdvisoryPlan): Promise<AdvisoryResult> {
+export async function applyAdvisory(db: pg.Pool, api: AdvisoryCommentApi, scan: PendingScan, plan: AdvisoryPlan, verifyLock: () => Promise<void>): Promise<AdvisoryResult> {
     if (plan.action === "none") return { outcome: plan.outcome, detail: plan.detail, wrote: false };
 
     const deadline = await installationDeadline(db, scan.installationId);
@@ -57,6 +60,7 @@ export async function applyAdvisory(db: pg.Pool, api: AdvisoryCommentApi, scan: 
             // Commit this note first, so an interrupted edit is never mistaken for a finished one.
             await db.query(`UPDATE pull_request_warnings SET updating = TRUE
                 WHERE repository_github_id = $1 AND pull_request_number = $2 AND marker = $3`, claimKey(scan));
+            await verifyLock();
             await api.updateComment(scan.repositoryId, plan.comment.id, plan.body);
         }
         const wrote = plan.action === "update";
@@ -73,6 +77,13 @@ export async function applyAdvisory(db: pg.Pool, api: AdvisoryCommentApi, scan: 
     );
     if (!claimed.rowCount) throw new UnconfirmedPostError();
 
+    // Losing the lock before dispatch is a confirmed non-send, so release the claim.
+    try {
+        await verifyLock();
+    } catch {
+        await setState(db, scan, "ready");
+        throw new CommentUnsentError();
+    }
     try {
         const commentId = await api.createComment(scan.repositoryId, scan.number, plan.body);
         await savePosted(db, scan, commentId);

@@ -4,7 +4,7 @@ import { buildApp } from "../src/app.js";
 import { env } from "../src/config/env.js";
 import { migrate } from "../src/db/migrate.js";
 import type { WebhookJob } from "../src/types/webhook.js";
-import { forkEvent, sign } from "./fixtures/webhook.js";
+import { forkEvent, pullRequestEvent, sign } from "./fixtures/webhook.js";
 
 const SECRET = "test-webhook-secret-123456";
 const pool = new pg.Pool({ connectionString: env.DATABASE_URL });
@@ -59,6 +59,22 @@ describe("POST /webhooks/github", () => {
       await app.close();
       await pool.query("DELETE FROM repositories WHERE github_id = $1", [repo]);
       await pool.query("DELETE FROM repository_widget_visibility WHERE repository_github_id = $1", [repo]);
+    }
+  });
+
+  it("keeps PR source and sensitive titles out of the webhook queue", async () => {
+    const { queued, appPromise } = setup();
+    const app = await appPromise;
+    try {
+      const title = "gh" + "p_" + "a".repeat(36);
+      const event = pullRequestEvent({ title, headRef: title, defaultBranch: title });
+      const body = { ...event, pull_request: { ...event.pull_request, body: "private excerpt" } };
+      await app.inject(request({ id: "route-test-source", event: "pull_request", body }));
+      expect(queued[0].payload).toMatchObject({ pull_request: { id: event.pull_request.id, title: "[redacted]" } });
+      expect(JSON.stringify(queued).includes(title)).toBe(false);
+      expect(JSON.stringify(queued)).not.toContain("private excerpt");
+    } finally {
+      await app.close();
     }
   });
 

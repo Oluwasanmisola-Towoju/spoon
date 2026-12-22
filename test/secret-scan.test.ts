@@ -18,7 +18,7 @@ import { fakeGitHub, SCAN_APP_ID } from "./fixtures/fake-github.js";
 import { pullRequestEvent, sign } from "./fixtures/webhook.js";
 
 // This suite drives signed webhooks through real queues and workers against a simulated GitHub.
-const secret = "local-scan-test-signing-key";
+const secret = randomUUID(); // ephemeral signing key for this suite only
 const REPO = { id: 7_500_001, owner: "spoon-demo", name: "scan-demo" };
 const INSTALLATION = 7_599;
 const TOKEN = "gh" + "p_" + "a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6q7R8";
@@ -34,9 +34,10 @@ probe.disconnect();
 if (!up) console.warn("\n⚠ Redis is not reachable at REDIS_URL: skipping the secret scan tests.\n");
 
 async function cleanUp() {
-  for (const table of ["secret_scans", "secret_scan_pull_requests", "pull_request_warnings", "repository_widget_visibility"]) {
-    await pool.query(`DELETE FROM ${table} WHERE repository_github_id = $1`, [REPO.id]);
-  }
+  await pool.query("DELETE FROM secret_scans WHERE repository_github_id = $1", [REPO.id]);
+  await pool.query("DELETE FROM secret_scan_pull_requests WHERE repository_github_id = $1", [REPO.id]);
+  await pool.query("DELETE FROM pull_request_warnings WHERE repository_github_id = $1", [REPO.id]);
+  await pool.query("DELETE FROM repository_widget_visibility WHERE repository_github_id = $1", [REPO.id]);
   await pool.query("DELETE FROM repositories WHERE github_id = $1", [REPO.id]);
   await pool.query("DELETE FROM installation_comment_cooldowns WHERE installation_id = $1", [INSTALLATION]);
   await pool.query("DELETE FROM pr_advisory_observations WHERE github_id = 7500100");
@@ -70,6 +71,7 @@ describe.skipIf(!up)("signed webhook -> secret scan", () => {
     });
     const app = await buildApp({ webhookSecret: secret, enqueueWebHook: webhooks.add });
     return {
+      scanWorker: scanWorker.worker,
       scanQueueName, dispatcher,
       async deliver(opts: Parameters<typeof pullRequestEvent>[0] = {}, id = `scan-test-${randomUUID()}`) {
         const payload = JSON.stringify(pullRequestEvent({
@@ -222,9 +224,12 @@ describe.skipIf(!up)("signed webhook -> secret scan", () => {
   });
 
   it("stops after five transient failures and keeps the reason safe", async () => {
+    const failed = vi.fn();
+    stack.scanWorker.on("failed", failed);
     github.intercept = (request) => { if (request.endsWith("/files")) throw new Error(`socket closed near ${TOKEN}`); };
     await stack.deliver();
     const row = await settled(A, "failed");
+    await vi.waitFor(() => expect(failed).toHaveBeenCalledOnce());
     expect(row.attempts).toBe(5);
     expect(github.count("/files")).toBe(5);
     expect(JSON.stringify(row)).not.toContain(TOKEN);
@@ -242,6 +247,22 @@ describe.skipIf(!up)("signed webhook -> secret scan", () => {
     expect(Date.now() - limitedAt).toBeGreaterThanOrEqual(950);
   });
 
+  it("rejects malformed scan jobs permanently before any API request", async () => {
+    const connection = new Redis(env.REDIS_URL, { maxRetriesPerRequest: null });
+    const queue = new Queue(stack.scanQueueName, { connection });
+    const failed = vi.fn();
+    stack.scanWorker.on("failed", failed);
+    try {
+      await queue.add("scan", { repositoryId: REPO.id, number: 5, headSha: "invalid" }, { attempts: 5 });
+      await vi.waitFor(() => expect(failed).toHaveBeenCalledOnce());
+      expect(failed.mock.calls[0][1].name).toBe("UnrecoverableError");
+      expect(github.requests).toEqual([]);
+    } finally {
+      await queue.close();
+      connection.disconnect();
+    }
+  });
+
   it("queues identifiers only and keeps source out of the database and logs", async () => {
     const output = ["log", "warn", "error", "info"].map((method) => vi.spyOn(console, method as "log").mockImplementation(() => {}));
     const jobs = new Queue(stack.scanQueueName, { connection: new Redis(env.REDIS_URL, { maxRetriesPerRequest: null }) });
@@ -254,12 +275,26 @@ describe.skipIf(!up)("signed webhook -> secret scan", () => {
       expect(queued).toEqual([{ repositoryId: REPO.id, number: 5, headSha: A }]);
       expect(github.comments).toHaveLength(1);
       expect(JSON.stringify(github.comments)).not.toContain(TOKEN);
-      const tables = (await pool.query("SELECT table_name FROM information_schema.tables WHERE table_schema = 'public' AND table_type = 'BASE TABLE'")).rows;
-      for (const { table_name } of tables) {
-        const contents = JSON.stringify((await pool.query(`SELECT * FROM "${table_name}"`)).rows);
-        expect(contents).not.toContain(TOKEN);
-        expect(contents).not.toContain(SOURCE);
-      }
+      // Check all persistent data using static identifiers. Fail if a new table needs coverage.
+      const tables = await pool.query("SELECT table_name FROM information_schema.tables WHERE table_schema = 'public' AND table_type = 'BASE TABLE'");
+      const records = await pool.query(`SELECT
+        (SELECT json_agg(t) FROM forkers t) AS forkers,
+        (SELECT json_agg(t) FROM forks t) AS forks,
+        (SELECT json_agg(t) FROM installation_comment_cooldowns t) AS installation_comment_cooldowns,
+        (SELECT json_agg(t) FROM pr_advisory_observations t) AS pr_advisory_observations,
+        (SELECT json_agg(t) FROM pull_request_warnings t) AS pull_request_warnings,
+        (SELECT json_agg(t) FROM pull_requests t) AS pull_requests,
+        (SELECT json_agg(t) FROM repositories t) AS repositories,
+        (SELECT json_agg(t) FROM repository_widget_visibility t) AS repository_widget_visibility,
+        (SELECT json_agg(t) FROM schema_migrations t) AS schema_migrations,
+        (SELECT json_agg(t) FROM secret_scan_pull_requests t) AS secret_scan_pull_requests,
+        (SELECT json_agg(t) FROM secret_scans t) AS secret_scans,
+        (SELECT json_agg(t) FROM webhook_deliveries t) AS webhook_deliveries,
+        (SELECT json_agg(t) FROM webhook_delivery_warnings t) AS webhook_delivery_warnings`);
+      expect(Object.keys(records.rows[0]).sort()).toEqual(tables.rows.map(row => row.table_name).sort());
+      const contents = JSON.stringify(records.rows);
+      expect(contents.includes(TOKEN)).toBe(false);
+      expect(contents.includes(SOURCE)).toBe(false);
       expect(JSON.stringify(output.flatMap((spy) => spy.mock.calls))).not.toContain(TOKEN);
     } finally {
       output.forEach((spy) => spy.mockRestore());
@@ -282,6 +317,22 @@ describe.skipIf(!up)("signed webhook -> secret scan", () => {
 
   describe("publishing one advisory", () => {
     beforeEach(() => { github.addFile("src/a.ts", SOURCE, TOKEN); });
+
+    it("updates an owned advisory on incomplete coverage even without a local claim", async () => {
+      github.comments.push({ id: 42, appId: SCAN_APP_ID, body: SECRET_ADVISORY_MARKER });
+      github.files = [{ filename: "binary", status: "modified", additions: 0 }];
+      await stack.deliver();
+      await settled(A, "completed");
+      expect(github.comments[0].body).toContain("Incomplete scan");
+    });
+
+    it("never treats malformed comment listings as proof of absence", async () => {
+      github.intercept = request => request.endsWith("/comments") && request.startsWith("GET")
+        ? Response.json("invalid") : undefined;
+      await stack.deliver();
+      await settled(A, "failed");
+      expect(github.count("POST")).toBe(0);
+    });
 
     it("posts once, then edits the same comment when findings change", async () => {
       const id = await stack.deliver();
@@ -487,6 +538,7 @@ describe.skipIf(!up)("signed webhook -> secret scan", () => {
       };
       await stack.deliver();
       await settled(A, "completed");
+      expect((await scan(A)).attempts).toBe(1);
       expect(github.count("/files")).toBe(1);
       expect(github.comments).toHaveLength(1);
     });
@@ -498,7 +550,7 @@ describe.skipIf(!up)("signed webhook -> secret scan", () => {
       github.intercept = async (request) => {
         if (!request.startsWith("GET") || !request.endsWith("/comments") || github.count("/comments") > 1) return;
         await pool.query(`SELECT pg_terminate_backend(pid) FROM pg_stat_activity
-          WHERE state = 'idle in transaction' AND query LIKE '%secret_scan_pull_requests%FOR UPDATE%'`);
+          WHERE state = 'idle in transaction' AND datname = current_database() AND query LIKE '%SELECT installation_id, delivery_id, requests FROM secret_scans%'`);
       };
       try {
         await stack.deliver();
@@ -526,6 +578,7 @@ describe.skipIf(!up)("signed webhook -> secret scan", () => {
       }, { repositoryId: REPO.id, number: 5, headSha: A });
       await Promise.all([run(), run()]);
       expect(await run()).toEqual({ retry: false }); // nothing is left to do afterwards
+      expect(github.count("GET /repositories/" + REPO.id + "/issues/5/comments")).toBe(1);
       expect((await scan(A)).status).toBe("completed");
       expect(github.comments).toHaveLength(1);
       expect(github.count("POST")).toBe(1);
