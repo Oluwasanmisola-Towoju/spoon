@@ -4,7 +4,7 @@ import type { SecretScanJob } from "../types/secret-scan.js";
 import { CommentRateLimitError, CommentRejectedError, installationDeadline, recordDeadline } from "./pr-checks.js";
 import type { ScanClient } from "./scan-client.js";
 import { applyAdvisory, planAdvisory, UnconfirmedPostError, type AdvisoryResult } from "./secret-advisory-delivery.js";
-import { closeScan, completeScan, loadPendingScan, lockPullRequest, requestScan, startAttempt, type PendingScan } from "./secret-scan-store.js";
+import { closeScan, completeScan, loadPendingScan, lockPullRequest, moveRequestedBase, requestScan, startAttempt, type PendingScan } from "./secret-scan-store.js";
 import { scanPullRequest } from "./secret-scanner.js";
 import { recordDeliveryWarning, withTransaction, type Queryable } from "./store.js";
 
@@ -52,6 +52,17 @@ export async function runSecretScan({ db, apiFor, enabled }: SecretScanDependenc
     const attempt = await startAttempt(db, scan);
     if (!attempt) return { retry: false }; // completed or replaced before this worker started
     const retry = { retry: true, attempt } as const;
+    // Only comment calls share the installation's cooldown with the existing advisories.
+    // A limit on a scan read delays this scan alone.
+    let commentLimited = false;
+    const viaComments = async <T>(call: () => Promise<T>): Promise<T> => {
+        try {
+            return await call();
+        } catch (error) {
+            commentLimited = error instanceof CommentRateLimitError;
+            throw error;
+        }
+    };
 
     // Report under this advisory's own name on the webhook delivery that asked for the scan.
     const report = async (outcome: string, detail: string, target: Queryable = db) => {
@@ -73,15 +84,31 @@ export async function runSecretScan({ db, apiFor, enabled }: SecretScanDependenc
         if (state.kind === "blocked") return close("blocked", state.detail);
         // GitHub's API can briefly trail its webhooks, so look twice before dropping a head.
         if (attempt < 2) return retry;
-        if (state.live) await requestScan(db, { ...job, headSha: state.live.headSha }, scan.installationId, undefined, state.live.baseSha);
+        // Hold the PR lock, so a scan of the live head that is completing right now is seen as done.
+        const live = state.live;
+        if (live) await withTransaction(db, async (client) => {
+            await lockPullRequest(client, scan);
+            await requestScan(client, { ...job, headSha: live.headSha }, scan.installationId, undefined, live.baseSha);
+        });
         const outcome = await close("superseded", state.detail);
         return outcome.retry ? outcome : { retry: false, followUp: state.live !== undefined };
     };
 
+    let retargetedTo: string | undefined;
     try {
         const api = apiFor(scan.installationId);
         const before = await checkEligibility(api, scan, enabled);
         if (before.kind !== "eligible") return await stop(before);
+        // GitHub's reads can trail the event that asked for this comparison. Never complete an older one.
+        if (scan.requestedBaseSha && before.live.baseSha !== scan.requestedBaseSha) {
+            return await stop({ kind: "outdated", detail: "pull request base changed" });
+        }
+        // Once GitHub has confirmed the requested base, a different one is a later retarget.
+        // Follow it on retry, once the rollback has released this transaction's row locks.
+        const retargeted = (baseSha: string): never => {
+            retargetedTo = baseSha;
+            throw new Error("PR comparison changed");
+        };
 
         // Patches and findings exist only inside this function call.
         const result = scanPullRequest(await api.listPatches(scan.repositoryId, scan.number, before.live));
@@ -99,18 +126,18 @@ export async function runSecretScan({ db, apiFor, enabled }: SecretScanDependenc
                 await client.query("COMMIT");
                 return { retry: false };
             }
-            const plan = await planAdvisory(db, api, scan, result);
+            const plan = await viaComments(() => planAdvisory(db, api, scan, result));
             // The patches describe whatever head was live, so confirm it right before any write.
             const after = await checkEligibility(api, scan, enabled);
             let advisory: AdvisoryResult | undefined;
             let movedTo: LivePullRequest | undefined;
             if (after.kind === "eligible") {
                 // A retarget can change the diff without changing the contributor's commit.
-                if (after.live.baseSha !== before.live.baseSha) throw new Error("PR comparison changed");
+                if (after.live.baseSha !== before.live.baseSha) retargeted(after.live.baseSha);
                 // Probe the same transaction after network waits. A lost connection released its lock.
                 const verifyLock = async () => { await client.query("SELECT 1"); };
                 await verifyLock();
-                advisory = await applyAdvisory(db, api, scan, plan, verifyLock);
+                advisory = await viaComments(() => applyAdvisory(db, api, scan, plan, verifyLock));
                 if (advisory.outcome !== "failed") {
                     const owner = await completeScan(client, scan, result, advisory.detail, before.live.baseSha);
                     if (owner) await recordDeliveryWarning(client, owner, "secret-scan", advisory.outcome, advisory.detail);
@@ -120,7 +147,7 @@ export async function runSecretScan({ db, apiFor, enabled }: SecretScanDependenc
                     const live = await api.getPullRequest(scan.repositoryId, scan.number);
                     if (live.open && live.headSha !== scan.headSha) movedTo = live;
                     // Roll back completion and reconcile the durable comment claim on retry.
-                    else if (live.open && live.baseSha !== before.live.baseSha) throw new Error("PR comparison changed");
+                    else if (live.open && live.baseSha !== before.live.baseSha) retargeted(live.baseSha);
                 }
                 if (movedTo) await requestScan(client, { ...job, headSha: movedTo.headSha }, scan.installationId, undefined, movedTo.baseSha);
             }
@@ -138,8 +165,10 @@ export async function runSecretScan({ db, apiFor, enabled }: SecretScanDependenc
     } catch (error) {
         // Access problems need a person, so stop. Everything else is retried within the budget.
         if (error instanceof CommentRejectedError) return close("blocked", error.message);
+        // A newer event may have set another requirement meanwhile. That one wins.
+        if (retargetedTo) await moveRequestedBase(db, scan, retargetedTo);
         const retryAt = error instanceof CommentRateLimitError ? error.retryAt : undefined;
-        if (retryAt) await recordDeadline(db, scan.installationId, retryAt);
+        if (retryAt && commentLimited) await recordDeadline(db, scan.installationId, retryAt);
         // Library diagnostics, including custom class names, may contain response data.
         console.error(`[worker] secret scan attempt ${attempt} failed`);
         const unconfirmed = error instanceof UnconfirmedPostError;

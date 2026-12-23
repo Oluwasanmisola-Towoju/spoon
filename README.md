@@ -68,7 +68,7 @@ Run `pnpm sync OWNER/REPO` to backfill and enable the card for a public reposito
 ![Fork stats](https://your-host/widget/OWNER/REPO.svg)
 ```
 
-Add `?theme=light` for the light theme. Install the GitHub App on the tracked repository and subscribe to fork, pull request, and repository events for future activity and visibility changes. Run the sync again for existing repositories after upgrading from a version that did not verify visibility. The sync reports partial coverage when the fork or PR listing reaches its page cap.
+Add `?theme=light` for the light theme. Install the GitHub App on the tracked repository and subscribe to fork, pull request, and repository events for future activity and visibility changes. Run the sync again for existing repositories after upgrading from a version that did not verify visibility. The sync reports partial coverage when the fork or PR listing reaches its page cap. Webhook jobs never carry text that looks like a credential, including a repository name. If a repository is renamed to such a name, Spoon retires the old address on the next fork or PR event but cannot learn the new one. The card stays offline until you run `pnpm sync NEW_OWNER/NEW_NAME`.
 
 ## How the pieces fit
 
@@ -88,6 +88,8 @@ Off by default. With `SECRET_SCANNING_ENABLED=true` and a configured GitHub App,
 - Source and matched values stay in memory. PostgreSQL keeps identifiers, status and counts in `secret_scans`, and Redis jobs carry identifiers only.
 - One scan examines at most 500 files and 5 MiB of patches. GitHub returns whole pages, so the last response can exceed the remaining budget. Added lines longer than 512 Ki UTF-16 code units are skipped and count as incomplete coverage. The comment says when files were skipped, and shows at most 20 findings.
 - A clean scan posts nothing. It also leaves an existing comment unchanged, because resolving advisories is not built yet. A deleted comment is not posted again.
+- A scan covers the base commit its webhook reported. If GitHub never confirms that base, the row ends `superseded` with `pull request base changed` instead of crediting the delivery with an older comparison.
+- A rate limit on a scan's own reads delays that scan only. Comment rate limits still pause every advisory on the installation, as before.
 - Set the switch to `false` and restart the worker to stop. Existing comments stay, and unfinished scans wait in PostgreSQL.
 
 In `secret_scans`, `blocked` means access must change first (private repository, missing grant, suspended App), `failed` means five attempts ran out, and `superseded` means the PR closed or moved to another head. After fixing the cause, push again or reopen the PR to request a new scan. If GitHub rejected the comment itself, first release it with `recover_pr_warning` (below) and the marker `<!-- spoon:potential-secrets -->`. If a delivery's `secret-scan` outcome stays `unresolved`, the worker stopped or lost contact while posting, and Spoon will not risk a duplicate. Follow the `confirmed-unsent` steps below with the same marker.

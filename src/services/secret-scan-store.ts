@@ -11,6 +11,7 @@ export interface PendingScan extends SecretScanJob {
     installationId: number;
     deliveryId: string | null;
     requests: number;
+    requestedBaseSha: string | null; // the comparison the owning event asked for, when it said
 }
 
 // Only these fields decide whether an event asks for a scan. Live state is checked later.
@@ -48,14 +49,16 @@ export async function requestScanForEvent(client: pg.PoolClient, payload: unknow
 // Create a scan, or ask again when its result is missing, outdated, or may be overtaken by this event.
 export async function requestScan(db: Queryable, scan: SecretScanJob, installationId: number, deliveryId?: string, baseSha?: string): Promise<void> {
     await db.query(
-        `INSERT INTO secret_scans (repository_github_id, pull_request_number, head_sha, installation_id, delivery_id)
-         VALUES ($1, $2, $3, $4, $5)
+        `INSERT INTO secret_scans (repository_github_id, pull_request_number, head_sha, installation_id, delivery_id, requested_base_sha)
+         VALUES ($1, $2, $3, $4, $5, $7)
          ON CONFLICT (repository_github_id, pull_request_number, head_sha) DO UPDATE SET
            status = 'pending', attempts = CASE WHEN secret_scans.status = 'pending' THEN secret_scans.attempts ELSE 0 END,
            requests = secret_scans.requests + 1, installation_id = EXCLUDED.installation_id,
-           delivery_id = COALESCE(EXCLUDED.delivery_id, secret_scans.delivery_id), detail = NULL, requested_at = now(), finished_at = NULL
+           delivery_id = COALESCE(EXCLUDED.delivery_id, secret_scans.delivery_id), requested_base_sha = EXCLUDED.requested_base_sha,
+           detail = NULL, requested_at = now(), finished_at = NULL
          WHERE secret_scans.status IN ('superseded', 'blocked', 'failed')
-            OR (secret_scans.status = 'pending' AND secret_scans.attempts > 0 AND EXCLUDED.delivery_id IS NOT NULL)
+            OR (secret_scans.status = 'pending' AND EXCLUDED.delivery_id IS NOT NULL AND (secret_scans.attempts > 0
+                OR secret_scans.requested_base_sha IS DISTINCT FROM EXCLUDED.requested_base_sha))
             OR (secret_scans.status = 'completed' AND (
                 $7::text IS NULL OR secret_scans.base_sha IS DISTINCT FROM $7
                 OR NOT EXISTS (SELECT FROM secret_scan_pull_requests latest WHERE latest.repository_github_id = $1
@@ -69,12 +72,12 @@ export async function requestScan(db: Queryable, scan: SecretScanJob, installati
 const keyOf = (scan: SecretScanJob) => [scan.repositoryId, scan.number, scan.headSha];
 
 export async function loadPendingScan(db: Queryable, job: SecretScanJob): Promise<PendingScan | null> {
-    const { rows } = await db.query<{ installation_id: string; delivery_id: string | null; requests: number }>(
-        `SELECT installation_id, delivery_id, requests FROM secret_scans
+    const { rows } = await db.query<{ installation_id: string; delivery_id: string | null; requests: number; requested_base_sha: string | null }>(
+        `SELECT installation_id, delivery_id, requests, requested_base_sha FROM secret_scans
          WHERE repository_github_id = $1 AND pull_request_number = $2 AND head_sha = $3 AND status = 'pending'`, keyOf(job),
     );
     const row = rows[0];
-    return row ? { ...job, installationId: Number(row.installation_id), deliveryId: row.delivery_id, requests: row.requests } : null;
+    return row ? { ...job, installationId: Number(row.installation_id), deliveryId: row.delivery_id, requests: row.requests, requestedBaseSha: row.requested_base_sha } : null;
 }
 
 // Count the attempt before doing any work, so a crash still uses up part of the budget.
@@ -85,6 +88,14 @@ export async function startAttempt(db: Queryable, scan: PendingScan): Promise<nu
            AND status = 'pending' AND requests = $4 RETURNING attempts`, [...keyOf(scan), scan.requests],
     );
     return rows[0]?.attempts ?? 0;
+}
+
+// Record a retarget that GitHub reported after confirming the requested base. Runs outside the
+// worker's transaction, so the rollback that follows cannot erase it.
+export async function moveRequestedBase(db: Queryable, scan: PendingScan, baseSha: string): Promise<void> {
+    await db.query(`UPDATE secret_scans SET requested_base_sha = $5
+        WHERE repository_github_id = $1 AND pull_request_number = $2 AND head_sha = $3
+          AND status = 'pending' AND requested_base_sha IS NOT DISTINCT FROM $4`, [...keyOf(scan), scan.requestedBaseSha, baseSha]);
 }
 
 // Close a scan without a result. Returns false when a newer event asked for the same head meanwhile.
@@ -108,10 +119,12 @@ export async function lockPullRequest(client: pg.PoolClient, scan: SecretScanJob
 // Store counts only. The caller has confirmed that this head is still live.
 export async function completeScan(client: pg.PoolClient, scan: PendingScan, result: PullRequestScan, detail: string, baseSha: string): Promise<string | null> {
     // RETURNING identifies the delivery that owns the row at the instant of completion.
+    // A newer event may have asked for another comparison meanwhile, so require the one scanned.
     const { rows } = await client.query<{ delivery_id: string | null }>(
         `UPDATE secret_scans SET status = 'completed', finding_count = $4, skipped_files = $5, more_files = $6,
          complete = $7, detail = $8, base_sha = $9, finished_at = now()
-         WHERE repository_github_id = $1 AND pull_request_number = $2 AND head_sha = $3 AND status = 'pending' RETURNING delivery_id`,
+         WHERE repository_github_id = $1 AND pull_request_number = $2 AND head_sha = $3 AND status = 'pending'
+           AND (requested_base_sha IS NULL OR requested_base_sha = $9) RETURNING delivery_id`,
         [...keyOf(scan), result.findings.length, result.skippedFiles, result.moreFiles, result.complete, detail, baseSha],
     );
 

@@ -245,6 +245,9 @@ describe.skipIf(!up)("signed webhook -> secret scan", () => {
     await stack.deliver();
     expect((await settled(A, "completed")).attempts).toBe(2);
     expect(Date.now() - limitedAt).toBeGreaterThanOrEqual(950);
+    // A read limit delays only this scan. The installation's comment cooldown stays untouched.
+    const { rowCount } = await pool.query("SELECT 1 FROM installation_comment_cooldowns WHERE installation_id = $1", [INSTALLATION]);
+    expect(rowCount).toBe(0);
   });
 
   it("rejects malformed scan jobs permanently before any API request", async () => {
@@ -538,6 +541,21 @@ describe.skipIf(!up)("signed webhook -> secret scan", () => {
       expect(github.count("/files")).toBe(2);
     });
 
+    it("never credits a delivery with an older comparison than the base it reported", async () => {
+      await stack.deliver();
+      await settled(A, "completed");
+      // The webhook already reports base C while GitHub's reads still agree on the old base.
+      const id = await stack.deliver({ action: "reopened", baseSha: C });
+      const outcome = await vi.waitFor(async () => {
+        const value = await deliveryOutcome(id);
+        expect(["posted", "skipped"]).toContain(value);
+        return value;
+      }, { timeout: 4_000, interval: 25 });
+      expect({ outcome, ...(await scan(A)) }).toMatchObject({ outcome: "skipped", status: "superseded", detail: "pull request base changed" });
+      expect(github.count("POST")).toBe(1); // only the first scan's advisory
+      expect(github.count("PATCH")).toBe(0);
+    });
+
     it("rescans a reopened comparison after a base change at the same head", async () => {
       await stack.deliver();
       await settled(A, "completed");
@@ -590,7 +608,7 @@ describe.skipIf(!up)("signed webhook -> secret scan", () => {
       github.intercept = async (request) => {
         if (!request.startsWith("GET") || !request.endsWith("/comments") || github.count("/comments") > 1) return;
         await pool.query(`SELECT pg_terminate_backend(pid) FROM pg_stat_activity
-          WHERE state = 'idle in transaction' AND datname = current_database() AND query LIKE '%SELECT installation_id, delivery_id, requests FROM secret_scans%'`);
+          WHERE state = 'idle in transaction' AND datname = current_database() AND query LIKE '%SELECT installation_id, delivery_id, requests%FROM secret_scans%'`);
       };
       try {
         await stack.deliver();
