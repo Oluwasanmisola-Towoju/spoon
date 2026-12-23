@@ -78,7 +78,14 @@ export async function recordPrivateRepository(client: pg.PoolClient, githubId: n
 
 // insert or update a repo and return the internal id for it
 // decided to store it here instead of copy pasting it into the REST sync and webhandlers
-export async function upsertRepository(db: Queryable, repo: RepoRecord): Promise<string> {
+export async function upsertRepository(db: pg.PoolClient, repo: RepoRecord): Promise<string> {
+    // Both ingestion paths run inside a transaction. Competing claims for this
+    // slug wait for commit, including when neither writer has inserted a repo yet.
+    const { rows: [claim] } = await db.query<{ digest: Buffer }>(
+        `INSERT INTO repository_slug_claims (digest)
+         VALUES (COALESCE(decode($1, 'hex'), sha256(convert_to(lower($2::text || '/' || $3::text), 'UTF8'))))
+         RETURNING digest`, [repo.slugDigest, repo.owner, repo.name]);
+
     // A redacted job can retire the old owner of a synced slug without copying
     // that name into a new row. Legacy jobs lack a digest and cannot prove reuse.
     const filtered = repo.name === "[redacted]" || repo.owner === "[redacted]";
@@ -93,12 +100,22 @@ export async function upsertRepository(db: Queryable, repo: RepoRecord): Promise
         }
         repo = { ...repo, name: `[redacted-${repo.id}]` };
     } else {
-        // A real slug can be reclaimed directly. Deletion cascades to the old repository's stats.
-        await db.query(
-            `DELETE FROM repositories
-             WHERE lower(owner) = lower($1) AND lower(name) = lower($2) AND github_id <> $3`,
-            [repo.owner, repo.name, repo.id]
+        // A newer or equally recent holder keeps its address and dependent stats.
+        // Store the delayed event by GitHub ID without colliding with the slug index.
+        const { rows: [holder] } = await db.query<{ newer: boolean }>(
+            `SELECT slug_observed_at >= $4 AS newer FROM repositories
+             WHERE lower(owner) = lower($1) AND lower(name) = lower($2) AND github_id <> $3 FOR UPDATE`,
+            [repo.owner, repo.name, repo.id, repo.slugObservedAt],
         );
+        if (holder?.newer) {
+            repo = { ...repo, name: `[redacted-${repo.id}]` };
+        } else if (holder) {
+            await db.query(
+                `DELETE FROM repositories WHERE lower(owner) = lower($1) AND lower(name) = lower($2)
+                 AND github_id <> $3 AND slug_observed_at < $4`,
+                [repo.owner, repo.name, repo.id, repo.slugObservedAt],
+            );
+        }
     }
 
     // Keep a newer total. Without timestamps to order two snapshots, preserve the higher count.
@@ -108,11 +125,11 @@ export async function upsertRepository(db: Queryable, repo: RepoRecord): Promise
         VALUES ($1, $2, $3, $4, date_trunc('second', $5::timestamptz), $8)
         ON CONFLICT (github_id) DO UPDATE SET
         slug_observed_at = GREATEST(repositories.slug_observed_at, EXCLUDED.slug_observed_at),
-        -- Keep a synced address unless the digest proves the repository moved.
+        -- Only a newer observation can rename a repository. Filtered names also need proof of a move.
         (owner, name) = (
             SELECT CASE WHEN keep_slug THEN repositories.owner ELSE EXCLUDED.owner END,
                    CASE WHEN keep_slug THEN repositories.name ELSE EXCLUDED.name END
-            FROM (SELECT $6::boolean AND (EXCLUDED.slug_observed_at <= repositories.slug_observed_at OR $7::text IS NULL OR
+            FROM (SELECT EXCLUDED.slug_observed_at <= repositories.slug_observed_at OR $6::boolean AND ($7::text IS NULL OR
                 sha256(convert_to(lower(repositories.owner || '/' || repositories.name), 'UTF8')) = decode($7, 'hex')
             ) AS keep_slug) decision
         ),
@@ -130,6 +147,8 @@ export async function upsertRepository(db: Queryable, repo: RepoRecord): Promise
         RETURNING id`,
     [repo.id, repo.owner, repo.name, repo.forksCount ?? null, repo.forksCount == null ? null : repo.forksCountObservedAt ?? null, filtered, repo.slugDigest ?? null, repo.slugObservedAt]
     );
+    // No durable lock state. Rollback also undoes the initial insert on failure.
+    await db.query("DELETE FROM repository_slug_claims WHERE digest = $1", [claim.digest]);
     return result.rows[0].id;
 }
 

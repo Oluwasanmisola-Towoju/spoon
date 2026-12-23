@@ -35,6 +35,54 @@ const prState = async () =>
   (await pool.query("SELECT state, merged_at, title, forker_id FROM pull_requests WHERE github_id = 7300001")).rows[0];
 
 describe("fork events", () => {
+  it("keeps the newer address when an old unfiltered job finishes last", async () => {
+    const deliveryId = "handler-test-rename";
+    await pool.query("INSERT INTO webhook_deliveries (delivery_id, event) VALUES ($1, 'fork')", [deliveryId]);
+    await run("fork", forkEvent({ repo: { ...DEMO_REPO, name: "renamed" } }));
+    await processWebhook(pool, { deliveryId, event: "fork", payload: forkEvent() });
+    const { rows } = await pool.query("SELECT name FROM repositories WHERE github_id = $1", [DEMO_REPO.id]);
+    expect(rows[0].name).toBe("renamed");
+  });
+
+  it.each(["older", "newer", "equal"])("orders a queued real slug against a holder with %s timing", async order => {
+    const deliveryId = "handler-test-real";
+    const holder = 7499883;
+    try {
+      // Give the competing repository an observation relative to the original delivery receipt.
+      await pool.query("INSERT INTO webhook_deliveries (delivery_id, event) VALUES ($1, 'fork')", [deliveryId]);
+      await pool.query(`INSERT INTO repositories (github_id, owner, name, slug_observed_at)
+        SELECT $1, $2, $3, received_at + $4::interval FROM webhook_deliveries WHERE delivery_id = $5`,
+        [holder, DEMO_REPO.owner, DEMO_REPO.name, order === "older" ? "-1 second" : order === "newer" ? "1 second" : "0", deliveryId]);
+      await processWebhook(pool, { deliveryId, event: "fork", payload: forkEvent() });
+      const { rows } = await pool.query("SELECT github_id, name FROM repositories WHERE github_id = ANY($1)", [[holder, DEMO_REPO.id]]);
+      expect(rows.find(row => Number(row.github_id) === holder)?.name).toBe(order === "older" ? undefined : DEMO_REPO.name);
+      expect(rows.find(row => Number(row.github_id) === DEMO_REPO.id).name)
+        .toBe(order === "older" ? DEMO_REPO.name : `[redacted-${DEMO_REPO.id}]`);
+    } finally {
+      await pool.query("DELETE FROM repositories WHERE github_id = $1", [holder]);
+    }
+  });
+
+  it("serializes concurrent claims for an initially unoccupied address", async () => {
+    const successor = 7499883;
+    try {
+      // Guarantee receipt order independently of which worker reaches the slug first.
+      await pool.query(`INSERT INTO webhook_deliveries (delivery_id, event, received_at)
+        VALUES ('handler-test-first', 'fork', now() - interval '1 second'), ('handler-test-next', 'fork', now())`);
+      const results = await Promise.allSettled([
+        processWebhook(pool, { deliveryId: "handler-test-first", event: "fork", payload: forkEvent() }),
+        processWebhook(pool, { deliveryId: "handler-test-next", event: "fork",
+          payload: forkEvent({ repo: { ...DEMO_REPO, id: successor }, forkId: 7200002 }) }),
+      ]);
+      expect(results.map(result => result.status)).toEqual(["fulfilled", "fulfilled"]);
+      const { rows } = await pool.query("SELECT github_id FROM repositories WHERE owner = $1 AND name = $2",
+        [DEMO_REPO.owner, DEMO_REPO.name]);
+      expect(Number(rows[0].github_id)).toBe(successor);
+    } finally {
+      await pool.query("DELETE FROM repositories WHERE github_id = $1", [successor]);
+    }
+  });
+
   it("preserves a synced successor when a filtered delivery waits in the queue", async () => {
     const name = "gh" + "p_" + "a".repeat(36);
     const deliveryId = "handler-test-delayed";

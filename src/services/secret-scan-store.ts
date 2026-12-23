@@ -84,6 +84,7 @@ export async function requestScan(db: Queryable, scan: SecretScanJob, installati
          VALUES ($1, $2, $3, $4, $5, $7)
          ON CONFLICT (repository_github_id, pull_request_number, head_sha) DO UPDATE SET
            status = 'pending', attempts = CASE WHEN secret_scans.status = 'pending' THEN secret_scans.attempts ELSE 0 END,
+           repair_attempt = CASE WHEN secret_scans.status = 'pending' THEN secret_scans.repair_attempt END,
            requests = secret_scans.requests + 1, installation_id = EXCLUDED.installation_id,
            delivery_id = COALESCE(EXCLUDED.delivery_id, secret_scans.delivery_id), requested_base_sha = EXCLUDED.requested_base_sha,
            detail = NULL, requested_at = now(), finished_at = NULL
@@ -117,13 +118,14 @@ export async function loadPendingScan(db: Queryable, job: SecretScanJob): Promis
 }
 
 // Count the attempt before doing any work, so a crash still uses up part of the budget.
-export async function startAttempt(db: Queryable, scan: PendingScan): Promise<number> {
-    const { rows } = await db.query<{ attempts: number }>(
+export async function startAttempt(db: Queryable, scan: PendingScan) {
+    // Incrementing consumes the numbered grant atomically, even for duplicate workers.
+    const { rows } = await db.query<{ attempts: number; recovered: boolean }>(
         `UPDATE secret_scans SET attempts = attempts + 1
          WHERE repository_github_id = $1 AND pull_request_number = $2 AND head_sha = $3
-           AND status = 'pending' AND requests = $4 RETURNING attempts`, [...keyOf(scan), scan.requests],
+           AND status = 'pending' AND requests = $4 RETURNING attempts, attempts IS NOT DISTINCT FROM repair_attempt AS recovered`, [...keyOf(scan), scan.requests],
     );
-    return rows[0]?.attempts ?? 0;
+    return rows[0] ?? null;
 }
 
 // Record a retarget that GitHub reported after confirming the requested base. Runs outside the
@@ -200,7 +202,7 @@ async function recoverEdits(db: Queryable): Promise<void> {
         WHERE w.repository_github_id = r.repository_github_id AND w.pull_request_number = r.pull_request_number
           AND w.marker = $1 RETURNING w.repository_github_id, w.pull_request_number
     )
-    UPDATE secret_scans s SET status = 'pending', finished_at = NULL, requested_at = now(), requests = requests + 1
+    UPDATE secret_scans s SET status = 'pending', repair_attempt = attempts + 1, finished_at = NULL, requested_at = now(), requests = requests + 1
     FROM dirty JOIN secret_scan_pull_requests p USING (repository_github_id, pull_request_number)
     WHERE s.repository_github_id = p.repository_github_id AND s.pull_request_number = p.pull_request_number
       AND s.head_sha = p.scanned_head_sha AND s.status = 'completed'

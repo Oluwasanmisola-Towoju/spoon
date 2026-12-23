@@ -50,8 +50,9 @@ export async function runSecretScan({ db, apiFor, enabled }: SecretScanDependenc
     const cooldown = await installationDeadline(db, scan.installationId);
     if (cooldown) return { retry: true, attempt: 1, retryAt: cooldown };
 
-    const attempt = await startAttempt(db, scan);
-    if (!attempt) return { retry: false }; // completed or replaced before this worker started
+    const started = await startAttempt(db, scan);
+    if (!started) return { retry: false }; // completed or replaced before this worker started
+    const { attempts: attempt, recovered } = started;
     const retry = { retry: true, attempt } as const;
     // Report under this advisory's own name on the webhook delivery that asked for the scan.
     const report = async (outcome: string, detail: string, target: Queryable = db) => {
@@ -66,7 +67,7 @@ export async function runSecretScan({ db, apiFor, enabled }: SecretScanDependenc
             return { retry: false, terminal: status !== "superseded" };
         });
     };
-    if (attempt > MAX_ATTEMPTS && (attempt > MAX_ATTEMPTS + 1 || !await needsRepair(db, scan))) return close("failed", "retry budget exhausted");
+    if (!recovered && attempt > MAX_ATTEMPTS && (attempt > MAX_ATTEMPTS + 1 || !await needsRepair(db, scan))) return close("failed", "retry budget exhausted");
 
     const stop = async (state: Exclude<Eligibility, { kind: "eligible" }>): Promise<ScanOutcome> => {
         if (state.kind === "disabled") return { retry: false };

@@ -338,6 +338,7 @@ describe.skipIf(!up)("signed webhook -> secret scan", () => {
         (SELECT json_agg(t) FROM pull_request_warnings t) AS pull_request_warnings,
         (SELECT json_agg(t) FROM pull_requests t) AS pull_requests,
         (SELECT json_agg(t) FROM repositories t) AS repositories,
+        (SELECT json_agg(t) FROM repository_slug_claims t) AS repository_slug_claims,
         (SELECT json_agg(t) FROM repository_widget_visibility t) AS repository_widget_visibility,
         (SELECT json_agg(t) FROM schema_migrations t) AS schema_migrations,
         (SELECT json_agg(t) FROM secret_advisory_edits t) AS secret_advisory_edits,
@@ -753,6 +754,28 @@ describe.skipIf(!up)("signed webhook -> secret scan", () => {
       expect(await deliveryOutcome((await scan(A)).delivery_id)).toBe("posted");
       expect(github.count("/compare/")).toBe(1);
       expect(github.comments).toHaveLength(1);
+    });
+
+    it.each([true, false])("grants one recovered edit after six attempts (success %s)", async succeeds => {
+      await stack.deliver();
+      await settled(A, "completed");
+      await stack.scanWorker.pause();
+      // A late PATCH overwrote the result of an already completed sixth attempt.
+      github.comments[0].body = SECRET_ADVISORY_MARKER;
+      await pool.query("UPDATE secret_scans SET attempts = 6 WHERE repository_github_id = $1", [REPO.id]);
+      await pool.query(`INSERT INTO secret_advisory_edits (repository_github_id, pull_request_number, recover_at)
+        VALUES ($1, 5, now())`, [REPO.id]);
+      if (!succeeds) github.intercept = request => {
+        if (request.startsWith("PATCH")) throw new Error("offline");
+      };
+      await stack.dispatcher.recover();
+      expect(await scan(A)).toMatchObject({ status: "pending", attempts: 6 });
+      stack.scanWorker.resume();
+      await vi.waitFor(async () => expect((await scan(A)).status).not.toBe("pending"), 4000);
+      await stack.dispatcher.recover();
+      expect(github.count("PATCH")).toBe(1);
+      expect(await scan(A)).toMatchObject({ status: succeeds ? "completed" : "failed", attempts: 7 });
+      if (succeeds) expect(github.comments[0].body).toContain("src/a.ts");
     });
 
     it("repairs a late PATCH after its lock is lost and another head completes", async () => {
