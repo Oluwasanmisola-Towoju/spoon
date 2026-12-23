@@ -14,7 +14,6 @@ export function fakeGitHub() {
     suspended: false,
     permission: "write",
     files: [] as Array<{ filename: string; status: string; additions: number; patch?: string }>,
-    moreFiles: false,
     filesHead: undefined as string | undefined, // lets the file list lag behind the PR's head
     comments: [] as FakeComment[],
     requests: [] as string[],
@@ -42,11 +41,13 @@ export function fakeGitHub() {
     if (path.startsWith("/app/installations/")) return Response.json({
       suspended_at: github.suspended ? "2026-01-01T00:00:00Z" : null, permissions: { pull_requests: github.permission },
     });
-    if (path.endsWith("/files")) return Response.json(github.files.map((file) => ({
-      changes: file.additions, contents_url: `https://api.github.com/repos/o/r/contents/f?ref=${github.filesHead ?? github.head}`, ...file,
-    })), {
-      headers: github.moreFiles ? { link: '<https://api.github.com/next>; rel="next"' } : {},
-    });
+    // The compare route fixes both commits even if the PR moves during the request.
+    if (path.includes("/compare/")) {
+      const [base, head] = path.split("/compare/")[1].split("...");
+      return Response.json({ base_commit: { sha: base }, files: github.files.map((file) => ({
+        changes: file.additions, contents_url: `https://api.github.com/repos/o/r/contents/f?ref=${github.filesHead ?? head}`, ...file,
+      })) });
+    }
     if (/\/pulls\/\d+$/.test(path)) return Response.json({
       state: github.open ? "open" : "closed", head: { sha: github.head }, changed_files: github.files.length, base: { sha: github.base, repo: { private: github.private } },
     });

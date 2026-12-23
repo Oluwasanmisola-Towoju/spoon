@@ -28,10 +28,13 @@ const scanEventSchema = z.object({
 });
 
 // Runs inside the webhook's transaction, so a stored event can never lose its scan request.
-export async function requestScanForEvent(client: pg.PoolClient, payload: unknown, deliveryId: string): Promise<void> {
+export async function requestScanForEvent(client: pg.PoolClient, payload: unknown, deliveryId: string, fresher: boolean): Promise<void> {
     const event = scanEventSchema.safeParse(payload);
     if (!event.success) return; // any other event leaves the added lines unchanged
     const { installation, pull_request: pr } = event.data;
+    // Serialize changes with the worker's final eligibility check and GitHub write.
+    const scan = { repositoryId: pr.base.repo.id, number: pr.number, headSha: pr.head.sha };
+    await lockPullRequest(client, scan);
     // Edits never enqueue work. A retarget only invalidates the exact old comparison,
     // so a delayed edit cannot supersede a result for a different base.
     if (event.data.action === "edited") {
@@ -39,15 +42,22 @@ export async function requestScanForEvent(client: pg.PoolClient, payload: unknow
         if (previous && previous !== pr.base.sha) {
             await client.query(`UPDATE secret_scans SET status = 'superseded', detail = 'pull request base changed'
                 WHERE repository_github_id = $1 AND pull_request_number = $2 AND head_sha = $3
-                  AND base_sha = $4 AND status = 'completed'`, [pr.base.repo.id, pr.number, pr.head.sha, previous]);
+                  AND ((base_sha = $4 AND status = 'completed')
+                    OR (requested_base_sha = $4 AND status = 'pending' AND $5))`, [pr.base.repo.id, pr.number, pr.head.sha, previous, fresher]);
         }
         return;
     }
-    await requestScan(client, { repositoryId: pr.base.repo.id, number: pr.number, headSha: pr.head.sha }, installation.id, deliveryId, pr.base.sha);
+    // A confirmed newer push revokes any older head even while REST still shows it.
+    if (fresher) {
+        await client.query(`UPDATE secret_scans SET status = 'superseded', detail = 'newer push received', finished_at = now()
+            WHERE repository_github_id = $1 AND pull_request_number = $2 AND head_sha <> $3 AND status = 'pending'`,
+            keyOf(scan));
+    }
+    await requestScan(client, scan, installation.id, deliveryId, pr.base.sha, fresher);
 }
 
 // Create a scan, or ask again when its result is missing, outdated, or may be overtaken by this event.
-export async function requestScan(db: Queryable, scan: SecretScanJob, installationId: number, deliveryId?: string, baseSha?: string): Promise<void> {
+export async function requestScan(db: Queryable, scan: SecretScanJob, installationId: number, deliveryId?: string, baseSha?: string, fresher = false): Promise<void> {
     await db.query(
         `INSERT INTO secret_scans (repository_github_id, pull_request_number, head_sha, installation_id, delivery_id, requested_base_sha)
          VALUES ($1, $2, $3, $4, $5, $7)
@@ -56,25 +66,30 @@ export async function requestScan(db: Queryable, scan: SecretScanJob, installati
            requests = secret_scans.requests + 1, installation_id = EXCLUDED.installation_id,
            delivery_id = COALESCE(EXCLUDED.delivery_id, secret_scans.delivery_id), requested_base_sha = EXCLUDED.requested_base_sha,
            detail = NULL, requested_at = now(), finished_at = NULL
-         WHERE secret_scans.status IN ('superseded', 'blocked', 'failed')
-            OR (secret_scans.status = 'pending' AND EXCLUDED.delivery_id IS NOT NULL AND (secret_scans.attempts > 0
-                OR secret_scans.requested_base_sha IS DISTINCT FROM EXCLUDED.requested_base_sha))
+         WHERE secret_scans.status IN ('blocked', 'failed')
+            OR (secret_scans.status = 'superseded' AND (EXCLUDED.delivery_id IS NOT NULL
+                OR secret_scans.detail IS DISTINCT FROM 'newer push received'))
+            OR (secret_scans.status = 'pending' AND EXCLUDED.delivery_id IS NOT NULL AND (
+                ($8 AND secret_scans.requested_base_sha IS DISTINCT FROM EXCLUDED.requested_base_sha)
+                OR (secret_scans.attempts > 0 AND secret_scans.requested_base_sha IS NOT DISTINCT FROM EXCLUDED.requested_base_sha)))
             OR (secret_scans.status = 'completed' AND (
                 $7::text IS NULL OR secret_scans.base_sha IS DISTINCT FROM $7
                 OR NOT EXISTS (SELECT FROM secret_scan_pull_requests latest WHERE latest.repository_github_id = $1
                     AND latest.pull_request_number = $2 AND latest.scanned_head_sha = $3)
                 OR EXISTS (SELECT FROM pull_request_warnings advisory WHERE advisory.repository_github_id = $1
                     AND advisory.pull_request_number = $2 AND advisory.marker = $6 AND advisory.updating)))`,
-        [scan.repositoryId, scan.number, scan.headSha, installationId, deliveryId ?? null, SECRET_ADVISORY_MARKER, baseSha ?? null],
+        [scan.repositoryId, scan.number, scan.headSha, installationId, deliveryId ?? null, SECRET_ADVISORY_MARKER, baseSha ?? null, fresher],
     );
 }
 
 const keyOf = (scan: SecretScanJob) => [scan.repositoryId, scan.number, scan.headSha];
 
+// Inside the publication transaction, keep a deferred retarget from changing the
+// comparison until commit. The initial standalone read releases its lock immediately.
 export async function loadPendingScan(db: Queryable, job: SecretScanJob): Promise<PendingScan | null> {
     const { rows } = await db.query<{ installation_id: string; delivery_id: string | null; requests: number; requested_base_sha: string | null }>(
         `SELECT installation_id, delivery_id, requests, requested_base_sha FROM secret_scans
-         WHERE repository_github_id = $1 AND pull_request_number = $2 AND head_sha = $3 AND status = 'pending'`, keyOf(job),
+         WHERE repository_github_id = $1 AND pull_request_number = $2 AND head_sha = $3 AND status = 'pending' FOR UPDATE`, keyOf(job),
     );
     const row = rows[0];
     return row ? { ...job, installationId: Number(row.installation_id), deliveryId: row.delivery_id, requests: row.requests, requestedBaseSha: row.requested_base_sha } : null;
@@ -95,7 +110,8 @@ export async function startAttempt(db: Queryable, scan: PendingScan): Promise<nu
 export async function moveRequestedBase(db: Queryable, scan: PendingScan, baseSha: string): Promise<void> {
     await db.query(`UPDATE secret_scans SET requested_base_sha = $5
         WHERE repository_github_id = $1 AND pull_request_number = $2 AND head_sha = $3
-          AND status = 'pending' AND requested_base_sha IS NOT DISTINCT FROM $4`, [...keyOf(scan), scan.requestedBaseSha, baseSha]);
+          AND status = 'pending' AND requested_base_sha IS NOT DISTINCT FROM $4 AND requests = $6`,
+        [...keyOf(scan), scan.requestedBaseSha, baseSha, scan.requests]);
 }
 
 // Close a scan without a result. Returns false when a newer event asked for the same head meanwhile.

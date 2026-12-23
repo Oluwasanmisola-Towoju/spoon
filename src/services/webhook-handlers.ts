@@ -143,11 +143,20 @@ async function handleFork(client: pg.PoolClient, payload: unknown): Promise<stri
   return "stored fork";
 }
 
-async function handlePullRequest(client: pg.PoolClient, payload: unknown): Promise<string> {
+async function handlePullRequest(client: pg.PoolClient, payload: unknown, scanDeliveryId?: string): Promise<string> {
   const event = parse(pullRequestEventSchema, payload, "pull_request");
   const pr = event.pull_request;
 
-  await observePullRequests(client, [pr.id], [pr.updated_at]);
+  const advanced = await observePullRequests(client, [pr.id], [pr.updated_at]);
+  // The observation upsert locks this PR until commit. Equal timestamps can still
+  // describe distinct pushes, but cannot prove a conflicting base is newer.
+  if (scanDeliveryId) {
+    const current = advanced || (await client.query(
+      "SELECT 1 FROM pr_advisory_observations WHERE github_id = $1 AND source_updated_at = $2",
+      [pr.id, pr.updated_at],
+    )).rowCount;
+    if (current) await requestScanForEvent(client, payload, scanDeliveryId, advanced === 1);
+  }
   if (!TRACKED_PR_ACTIONS.has(event.action)) return `ignored: action "${event.action}" is not tracked`;
 
   // Same rule as the REST sync: a PR is "from a fork" when its source repo
@@ -241,8 +250,7 @@ export async function processWebhook(db: pg.Pool, job: WebhookJob, options: { sc
           outcome = await handleFork(client, job.payload);
           break;
         case "pull_request":
-          outcome = await handlePullRequest(client, job.payload);
-          if (options.scanSecrets) await requestScanForEvent(client, job.payload, job.deliveryId);
+          outcome = await handlePullRequest(client, job.payload, options.scanSecrets ? job.deliveryId : undefined);
           break;
         default:
           outcome = `ignored: event "${job.event}" is not handled`;

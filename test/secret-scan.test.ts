@@ -11,7 +11,7 @@ import { createWebhookQueue } from "../src/queue/webhook-queue.js";
 import { createScanClient } from "../src/services/scan-client.js";
 import { SECRET_ADVISORY_MARKER } from "../src/services/secret-advisory.js";
 import { runSecretScan } from "../src/services/secret-scan.js";
-import { createScanDispatcher } from "../src/services/secret-scan-store.js";
+import { createScanDispatcher, loadPendingScan, moveRequestedBase, startAttempt } from "../src/services/secret-scan-store.js";
 import { createSecretScanWorker } from "../src/workers/secret-scan-worker.js";
 import { createWebhookWorker } from "../src/workers/webhook-worker.js";
 import { fakeGitHub, SCAN_APP_ID } from "./fixtures/fake-github.js";
@@ -132,7 +132,7 @@ describe.skipIf(!up)("signed webhook -> secret scan", () => {
     await stack.deliver(opts); // another delivery for the same head
     await stack.deliver({ action: "edited" });
     await new Promise((resolve) => setTimeout(resolve, 400));
-    expect(github.count("/files")).toBe(1);
+    expect(github.count("/compare/")).toBe(1);
   });
 
   it.each(["edited", "closed", "converted_to_draft", "ready_for_review"])("ignores a %s event", async (action) => {
@@ -141,19 +141,43 @@ describe.skipIf(!up)("signed webhook -> secret scan", () => {
     expect(github.requests).toEqual([]);
   });
 
+  it("only lets a fresher webhook replace an unattempted comparison", async () => {
+    await stack.scanWorker.pause();
+    await stack.deliver();
+    await stack.deliver({ baseSha: B });
+    expect((await scan(A)).requested_base_sha).toBe(github.base);
+    const latest = await stack.deliver({ baseSha: C, updatedAt: "2026-04-02T00:00:00Z" });
+    await stack.deliver({ baseSha: B });
+    expect(await scan(A)).toMatchObject({ requested_base_sha: C, delivery_id: latest, attempts: 0 });
+  });
+
+  it("keeps a renewed request authoritative over a deferred retarget", async () => {
+    await stack.scanWorker.pause();
+    await stack.deliver();
+    const job = { repositoryId: REPO.id, number: 5, headSha: A };
+    const pending = await loadPendingScan(pool, job);
+    // Simulate the interval between the worker rollback and its deferred update.
+    await startAttempt(pool, pending!);
+    const latest = await stack.deliver({ updatedAt: "2026-04-02T00:00:00Z" });
+    await moveRequestedBase(pool, pending!, C);
+    expect((await scan(A)).requested_base_sha).toBe(github.base);
+    await stack.deliver({ baseSha: B });
+    expect(await scan(A)).toMatchObject({ requested_base_sha: github.base, delivery_id: latest });
+  });
+
   it("coalesces rapid pushes into one scan of the live head", async () => {
     github.head = C;
     await Promise.all([A, B, C].map((headSha) => stack.deliver({ action: "synchronize", headSha })));
     await settled(C, "completed");
     await settled(A, "superseded");
     await settled(B, "superseded");
-    expect(github.count("/files")).toBe(1);
+    expect(github.count("/compare/")).toBe(1);
   });
 
   it("drops a result when the head moves mid-scan and scans the new head without waiting for its webhook", async () => {
     await stack.close();
     stack = await start(60_000); // rule out the periodic sweep as the reason this works
-    github.intercept = (request) => { if (request.endsWith("/files")) github.head = B; };
+    github.intercept = (request) => { if (request.includes("/compare/")) github.head = B; };
     await stack.deliver();
     await settled(A, "superseded");
     await settled(B, "completed");
@@ -167,7 +191,7 @@ describe.skipIf(!up)("signed webhook -> secret scan", () => {
     await settled(B, "completed");
     github.head = A;
     await stack.deliver({ action: "synchronize" });
-    await vi.waitFor(() => expect(github.count("/files")).toBe(3), 10_000);
+    await vi.waitFor(() => expect(github.count("/compare/")).toBe(3), 10_000);
     await settled(A, "completed");
   });
 
@@ -180,14 +204,14 @@ describe.skipIf(!up)("signed webhook -> secret scan", () => {
     arrange();
     await stack.deliver();
     expect((await settled(A, "blocked")).detail).toContain(reason);
-    expect(github.requests.filter((request) => request.endsWith("/files"))).toEqual([]);
+    expect(github.requests.filter((request) => request.includes("/compare/"))).toEqual([]);
   });
 
   it("does not scan a PR that closed before the job ran", async () => {
     github.open = false;
     await stack.deliver();
     await settled(A, "superseded");
-    expect(github.count("/files")).toBe(0);
+    expect(github.count("/compare/")).toBe(0);
   });
 
   it("requests nothing while disabled and resumes queued work once enabled again", async () => {
@@ -226,19 +250,19 @@ describe.skipIf(!up)("signed webhook -> secret scan", () => {
   it("stops after five transient failures and keeps the reason safe", async () => {
     const failed = vi.fn();
     stack.scanWorker.on("failed", failed);
-    github.intercept = (request) => { if (request.endsWith("/files")) throw new Error(`socket closed near ${TOKEN}`); };
+    github.intercept = (request) => { if (request.includes("/compare/")) throw new Error(`socket closed near ${TOKEN}`); };
     await stack.deliver();
     const row = await settled(A, "failed");
     await vi.waitFor(() => expect(failed).toHaveBeenCalledOnce());
     expect(row.attempts).toBe(5);
-    expect(github.count("/files")).toBe(5);
+    expect(github.count("/compare/")).toBe(5);
     expect(JSON.stringify(row)).not.toContain(TOKEN);
   });
 
   it("waits for GitHub's retry time after a rate limit", async () => {
     let limitedAt = 0;
     github.intercept = (request) => {
-      if (!request.endsWith("/files") || limitedAt) return;
+      if (!request.includes("/compare/") || limitedAt) return;
       limitedAt = Date.now();
       return Response.json({}, { status: 429, headers: { "retry-after": "1" } });
     };
@@ -271,7 +295,7 @@ describe.skipIf(!up)("signed webhook -> secret scan", () => {
     const jobs = new Queue(stack.scanQueueName, { connection: new Redis(env.REDIS_URL, { maxRetriesPerRequest: null }) });
     let queued: unknown;
     github.addFile(`${TOKEN}.ts`, SOURCE, TOKEN);
-    github.intercept = async (request) => { if (request.endsWith("/files")) queued = (await jobs.getActive()).map(({ data }) => data); };
+    github.intercept = async (request) => { if (request.includes("/compare/")) queued = (await jobs.getActive()).map(({ data }) => data); };
     try {
       await stack.deliver();
       await settled(A, "completed");
@@ -524,12 +548,64 @@ describe.skipIf(!up)("signed webhook -> secret scan", () => {
       github.addFile("src/clean.ts", "ok");
       github.filesHead = B;
       github.intercept = (request) => {
-        if (!request.endsWith("/files") || github.count("/files") < 2) return;
+        if (!request.includes("/compare/") || github.count("/compare/") < 2) return;
         github.files = filesForA;
         github.filesHead = undefined;
       };
       await stack.deliver();
       expect(await settled(A, "completed")).toMatchObject({ finding_count: 1, attempts: 2 });
+    });
+
+    it("does not publish stale findings when a newer comparison arrives during patch reads", async () => {
+      github.intercept = async request => {
+        if (request.includes("/compare/") && github.count("/compare/") === 1) {
+          await stack.deliver({ baseSha: C, updatedAt: "2026-04-02T00:00:00Z" });
+        }
+      };
+      await stack.deliver();
+      await settled(A, "superseded");
+      expect(github.comments).toHaveLength(0);
+    });
+
+    it("revokes publication when a newer push arrives before GitHub shows its head", async () => {
+      github.intercept = async request => {
+        if (request.includes("/compare/") && github.count("/compare/") === 1) {
+          await stack.deliver({ action: "synchronize", headSha: B, updatedAt: "2026-04-02T00:00:00Z" });
+        }
+      };
+      await stack.deliver();
+      await settled(B, "superseded");
+      await settled(A, "superseded");
+      expect(github.comments).toHaveLength(0);
+    });
+
+    it("serializes a second worker's deferred retarget with publication", async () => {
+      await stack.scanWorker.pause();
+      await stack.deliver();
+      const pending = await loadPendingScan(pool, { repositoryId: REPO.id, number: 5, headSha: A });
+      let move: Promise<void> | undefined;
+      github.intercept = async request => {
+        if (!request.endsWith("/comments") || move) return;
+        // A previous attempt rolled back and is following a retarget during this lookup.
+        move = moveRequestedBase(pool, pending!, B);
+        await Promise.race([move, new Promise(resolve => setTimeout(resolve, 100))]);
+      };
+      stack.scanWorker.resume();
+      await vi.waitFor(async () => expect((await scan(A)).status).not.toBe("pending"), 5000);
+      expect(move).toBeDefined();
+      await move;
+      expect(await scan(A)).toMatchObject({ status: "completed", requested_base_sha: github.base });
+    });
+
+    it("keeps a rate-limited marker lookup out of the installation cooldown", async () => {
+      github.intercept = request => {
+        if (request.endsWith("/comments") && github.count("/comments") === 1) {
+          return Response.json({}, { status: 429, headers: { "retry-after": "1" } });
+        }
+      };
+      await stack.deliver();
+      expect((await settled(A, "completed")).attempts).toBe(2);
+      expect((await pool.query("SELECT 1 FROM installation_comment_cooldowns WHERE installation_id = $1", [INSTALLATION])).rowCount).toBe(0);
     });
 
     it("checks the base on reopen even when the edit webhook was missed", async () => {
@@ -538,7 +614,7 @@ describe.skipIf(!up)("signed webhook -> secret scan", () => {
       github.base = C;
       await stack.deliver({ action: "reopened" });
       expect((await settled(A, "completed")).base_sha).toBe(C);
-      expect(github.count("/files")).toBe(2);
+      expect(github.count("/compare/")).toBe(2);
     });
 
     it("never credits a delivery with an older comparison than the base it reported", async () => {
@@ -564,7 +640,7 @@ describe.skipIf(!up)("signed webhook -> secret scan", () => {
       github.addFile("new-base.ts", TOKEN);
       await stack.deliver({ action: "edited", previousBase: "d".repeat(40) });
       expect((await scan(A)).status).toBe("superseded");
-      expect(github.count("/files")).toBe(1);
+      expect(github.count("/compare/")).toBe(1);
       await stack.deliver({ action: "reopened" });
       expect((await settled(A, "completed")).base_sha).toBe(B);
       expect(github.comments[0].body).toContain("new-base.ts");
@@ -589,7 +665,7 @@ describe.skipIf(!up)("signed webhook -> secret scan", () => {
     it("scans a head once even when another event for it arrives during the scan", async () => {
       let arrived = false;
       github.intercept = async (request) => {
-        if (!request.endsWith("/files") || arrived) return;
+        if (!request.includes("/compare/") || arrived) return;
         arrived = true;
         await stack.deliver({ action: "synchronize" });
       };
@@ -597,7 +673,7 @@ describe.skipIf(!up)("signed webhook -> secret scan", () => {
       await settled(A, "completed");
       expect((await scan(A)).attempts).toBe(1);
       expect(await deliveryOutcome((await scan(A)).delivery_id)).toBe("posted");
-      expect(github.count("/files")).toBe(1);
+      expect(github.count("/compare/")).toBe(1);
       expect(github.comments).toHaveLength(1);
     });
 
@@ -629,7 +705,7 @@ describe.skipIf(!up)("signed webhook -> secret scan", () => {
       let waiting = 0;
       let release!: () => void;
       const both = new Promise<void>((resolve) => { release = resolve; });
-      github.intercept = async (request) => { if (request.endsWith("/files")) { if (++waiting === 2) release(); await both; } };
+      github.intercept = async (request) => { if (request.includes("/compare/")) { if (++waiting === 2) release(); await both; } };
       const run = () => runSecretScan({
         db: pool, enabled: () => true,
         apiFor: () => createScanClient(github.octokit(), github.octokit(), INSTALLATION, { appId: SCAN_APP_ID, getBotLogin: async () => "spoon[bot]" }),

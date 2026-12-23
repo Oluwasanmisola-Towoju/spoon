@@ -149,10 +149,12 @@ export async function upsertForker(db: Queryable, user: UserRecord): Promise<str
 // Sorting the batch gives concurrent syncs a consistent lock order.
 export async function observePullRequests(db: Queryable, ids: number[], updated: string[]) {
     if (!ids.length) return;
-    await db.query(`INSERT INTO pr_advisory_observations (github_id, source_updated_at)
+    const observed = await db.query(`INSERT INTO pr_advisory_observations (github_id, source_updated_at)
         SELECT * FROM unnest($1::bigint[], $2::timestamptz[]) ORDER BY 1
         ON CONFLICT (github_id) DO UPDATE SET source_updated_at = EXCLUDED.source_updated_at
         WHERE EXCLUDED.source_updated_at > pr_advisory_observations.source_updated_at`, [ids, updated]);
+    // A single webhook advances the observation only for a strictly newer GitHub timestamp.
+    return observed.rowCount;
 }
 
 // Record one advisory type's result for a delivery. A confirmed post is final.

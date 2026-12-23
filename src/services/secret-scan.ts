@@ -52,7 +52,7 @@ export async function runSecretScan({ db, apiFor, enabled }: SecretScanDependenc
     const attempt = await startAttempt(db, scan);
     if (!attempt) return { retry: false }; // completed or replaced before this worker started
     const retry = { retry: true, attempt } as const;
-    // Only comment calls share the installation's cooldown with the existing advisories.
+    // Only comment writes share the installation's cooldown with the existing advisories.
     // A limit on a scan read delays this scan alone.
     let commentLimited = false;
     const viaComments = async <T>(call: () => Promise<T>): Promise<T> => {
@@ -122,12 +122,18 @@ export async function runSecretScan({ db, apiFor, enabled }: SecretScanDependenc
             await client.query("BEGIN");
             await lockPullRequest(client, scan);
             // A duplicate may have finished while this worker waited for the row lock.
-            if (!await loadPendingScan(client, job)) {
+            const current = await loadPendingScan(client, job);
+            if (!current) {
                 await client.query("COMMIT");
                 return { retry: false };
             }
-            const plan = await viaComments(() => planAdvisory(db, api, scan, result));
-            // The patches describe whatever head was live, so confirm it right before any write.
+            // Coalesce identical comparisons, but never publish for a replaced base or installation.
+            if (current.requestedBaseSha !== scan.requestedBaseSha || current.installationId !== scan.installationId) {
+                await client.query("COMMIT");
+                return retry;
+            }
+            const plan = await planAdvisory(db, api, scan, result);
+            // Confirm the pinned comparison is still live just before any write.
             const after = await checkEligibility(api, scan, enabled);
             let advisory: AdvisoryResult | undefined;
             let movedTo: LivePullRequest | undefined;

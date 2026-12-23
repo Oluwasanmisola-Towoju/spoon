@@ -14,7 +14,7 @@ import type {
 import { throwCommentError } from "./github-app.js";
 
 const PER_PAGE = 100; // max allowed by GitHub
-const MAX_PATCH_PAGES = 5; // 5 pages of 100 caps one scan at 500 files
+const MAX_COMPARE_FILES = 300; // GitHub only includes files on the first comparison page
 const MAX_PATCH_BYTES = 5 * 1024 * 1024; // all patches of one scan together
 const DEFAULT_MAX_PAGES = 10; // cap how many pages we fetch to protect rate limit
 
@@ -215,45 +215,43 @@ export function createPullRequestReader(octokit: Octokit): PullRequestReader {
             return { open: pr.state === "open", headSha: pr.head.sha, baseSha: pr.base.sha, changedFiles: pr.changed_files, private: pr.base.repo.private };
         },
 
-        async listPatches(repositoryId, number, live) {
+        async listPatches(repositoryId, _number, live) {
             const result: PullRequestPatches = { files: [], skippedFiles: 0, moreFiles: false };
             const wrongHead = () => new Error("GitHub listed files for a different head");
             let bytesLeft = MAX_PATCH_BYTES;
             let listed = 0;
             let headConfirmed = false;
 
-            for (let page = 1; page <= MAX_PATCH_PAGES; page++) {
-                const { data, headers } = await get("/repositories/{repositoryId}/pulls/{number}/files", {
-                    repositoryId, number, per_page: PER_PAGE, page,
-                });
-                // Enforce our own limits even if the server ignores per_page.
-                const oversized = Array.isArray(data) && data.length > PER_PAGE;
-                for (const file of parseResponse(filesSchema, oversized ? data.slice(0, PER_PAGE) : data)) {
-                    listed += 1;
-                    // Deletions can name the base commit. File counts alone never verify a head.
-                    const matches = new URL(file.contents_url).searchParams.get("ref") === live.headSha;
-                    const noPatchNeeded = file.status === "removed" || file.status === "unchanged";
-                    if (!matches && !noPatchNeeded) throw wrongHead();
-                    if (matches) headConfirmed = true;
-                    if (noPatchNeeded) {
-                        if (!matches) result.skippedFiles += 1;
-                        continue;
-                    }
-                    if (file.status === "renamed" && file.patch === undefined && file.changes === 0) continue;
-
-                    // GitHub omits patches for binary and oversized files without saying which applies.
-                    const size = Buffer.byteLength(file.patch ?? "");
-                    if (file.patch === undefined || size > bytesLeft) {
-                        result.skippedFiles += 1;
-                        continue;
-                    }
-                    bytesLeft -= size;
-                    result.files.push({ path: file.filename, additions: file.additions, patch: file.patch });
+            // Pin both revisions so a temporary retarget cannot substitute another PR diff.
+            const { data } = await get("/repositories/{repositoryId}/compare/{basehead}", {
+                repositoryId, basehead: `${live.baseSha}...${live.headSha}`, per_page: 1,
+            });
+            const comparison = parseResponse(z.object({
+                base_commit: z.object({ sha: headShaSchema }), files: z.array(z.unknown()),
+            }), data);
+            if (comparison.base_commit.sha !== live.baseSha) throw new Error("GitHub compared a different base");
+            // Link headers paginate commits, never files. Bound unexpected oversized responses too.
+            result.moreFiles = comparison.files.length > MAX_COMPARE_FILES;
+            for (const file of parseResponse(filesSchema, comparison.files.slice(0, MAX_COMPARE_FILES))) {
+                listed += 1;
+                // Deletions can name the base commit. File counts alone never verify a head.
+                const matches = new URL(file.contents_url).searchParams.get("ref") === live.headSha;
+                const noPatchNeeded = file.status === "removed" || file.status === "unchanged";
+                if (!matches && !noPatchNeeded) throw wrongHead();
+                if (matches) headConfirmed = true;
+                if (noPatchNeeded) {
+                    if (!matches) result.skippedFiles += 1;
+                    continue;
                 }
-                // GitHub announces a further page in the Link header.
-                result.moreFiles = /rel="next"/.test(headers.link ?? "");
-                if (oversized) result.moreFiles = true;
-                if (oversized || !result.moreFiles || bytesLeft === 0) break;
+                if (file.status === "renamed" && file.patch === undefined && file.changes === 0) continue;
+                // GitHub omits patches for binary and oversized files without saying which applies.
+                const size = Buffer.byteLength(file.patch ?? "");
+                if (file.patch === undefined || size > bytesLeft) {
+                    result.skippedFiles += 1;
+                    continue;
+                }
+                bytesLeft -= size;
+                result.files.push({ path: file.filename, additions: file.additions, patch: file.patch });
             }
             // A size mismatch without any verified head is evidence of a stale listing.
             if (!headConfirmed && !result.moreFiles && listed !== live.changedFiles) throw wrongHead();
