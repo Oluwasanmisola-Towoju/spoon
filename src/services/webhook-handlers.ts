@@ -122,7 +122,7 @@ function parse<T>(schema: z.ZodType<T>, payload: unknown, event: string): T {
 
 async function handleFork(client: pg.PoolClient, payload: unknown, receivedAt: string): Promise<string> {
   const event = parse(forkEventSchema, payload, "fork");
-  const repositoryId = await upsertRepository(client, {
+  const { id: repositoryId } = await upsertRepository(client, {
     id: event.repository.id,
     owner: event.repository.owner.login,
     name: event.repository.name,
@@ -160,7 +160,7 @@ async function handlePullRequest(client: pg.PoolClient, payload: unknown, receiv
   if (!pr.user && pr.state === "open") return "ignored: author account was deleted";
 
   // A delayed PR snapshot must not replace the total obtained from a fork event or sync.
-  const repositoryId = await upsertRepository(client, {
+  const { id: repositoryId } = await upsertRepository(client, {
     id: event.repository.id,
     owner: event.repository.owner.login,
     name: event.repository.name,

@@ -6,6 +6,12 @@ export const SECRET_ADVISORY_MARKER = "<!-- spoon:potential-secrets -->";
 const MAX_FINDINGS = 20;
 const MAX_PATH_LENGTH = 100;
 
+// The two commits whose difference was scanned.
+export interface ScannedComparison {
+    headSha: string;
+    baseSha: string;
+}
+
 const count = (amount: number, singular: string, plural: string) => `${amount} ${amount === 1 ? singular : plural}`;
 
 // File names come from strangers, so turn each one into a single harmless code span.
@@ -45,7 +51,7 @@ function coverageNote({ skippedFiles, moreFiles }: PullRequestScan): string | nu
     return gaps.length ? `**Incomplete scan:** ${gaps.join(" ")}` : null;
 }
 
-export function renderSecretAdvisory(scan: PullRequestScan): string {
+export function renderSecretAdvisory(scan: PullRequestScan, { headSha, baseSha }: ScannedComparison): string {
     const intro = scan.findings.length
         ? `Spoon found potential credentials on lines added by this pull request. It matches known formats only and never tests whether a credential works.\n\n${findingsTable(scan.findings)}`
         : "The latest scan found no potential credentials on the added lines it could examine. This does not mean earlier findings are resolved.";
@@ -56,6 +62,9 @@ export function renderSecretAdvisory(scan: PullRequestScan): string {
 2. Create a replacement and keep it out of the repository, for example in an environment variable.
 3. Remove it from your branch. Deleting the line is not enough, because Git history keeps earlier commits.`;
 
-    return [SECRET_ADVISORY_MARKER, "### Potential credentials in this pull request", intro, coverageNote(scan), guidance,
+    // A later push or retarget can outdate this comment, so let readers see what it describes.
+    const compared = `This result covers commit \`${headSha.slice(0, 12)}\` against base \`${baseSha.slice(0, 12)}\`. Later changes to the pull request may not be reflected.`;
+
+    return [SECRET_ADVISORY_MARKER, "### Potential credentials in this pull request", intro, coverageNote(scan), compared, guidance,
         "This is advisory only. If a finding is a harmless placeholder, no action is needed."].filter(Boolean).join("\n\n");
 }

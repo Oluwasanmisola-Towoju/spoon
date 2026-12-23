@@ -5,7 +5,7 @@ import type { SecretFinding } from "../src/services/secret-scanner.js";
 
 const finding = (path = "src/config.ts", line = 12): SecretFinding => ({ path, line, kind: "GitHub token" });
 const render = (findings: SecretFinding[], over = {}) =>
-  renderSecretAdvisory({ findings, skippedFiles: 0, moreFiles: false, complete: true, ...over });
+  renderSecretAdvisory({ findings, skippedFiles: 0, moreFiles: false, complete: true, ...over }, { headSha: "a".repeat(40), baseSha: "b".repeat(40) });
 const rows = (body: string) => body.split("\n").filter((line) => line.startsWith("| GitHub token"));
 
 describe("renderSecretAdvisory", () => {

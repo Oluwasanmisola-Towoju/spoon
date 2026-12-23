@@ -1,6 +1,6 @@
 import type pg from "pg";
 import { CommentRateLimitError, CommentRejectedError, CommentUnsentError, installationDeadline, type AdvisoryCommentApi, type AdvisoryComment } from "./pr-checks.js";
-import { renderSecretAdvisory, SECRET_ADVISORY_MARKER } from "./secret-advisory.js";
+import { renderSecretAdvisory, SECRET_ADVISORY_MARKER, type ScannedComparison } from "./secret-advisory.js";
 import type { PendingScan } from "./secret-scan-store.js";
 import type { PullRequestScan } from "./secret-scanner.js";
 
@@ -21,7 +21,7 @@ export interface AdvisoryResult {
 
 const claimKey = (scan: PendingScan) => [scan.repositoryId, scan.number, SECRET_ADVISORY_MARKER];
 
-export async function planAdvisory(db: pg.Pool, api: AdvisoryCommentApi, scan: PendingScan, result: PullRequestScan): Promise<AdvisoryPlan> {
+export async function planAdvisory(db: pg.Pool, api: AdvisoryCommentApi, scan: PendingScan, result: PullRequestScan, compared: ScannedComparison): Promise<AdvisoryPlan> {
     const { rows } = await db.query<{ state: string; updating: boolean }>(
         `SELECT state, updating FROM pull_request_warnings
          WHERE repository_github_id = $1 AND pull_request_number = $2 AND marker = $3`, claimKey(scan),
@@ -34,7 +34,7 @@ export async function planAdvisory(db: pg.Pool, api: AdvisoryCommentApi, scan: P
     }
     if (state === "failed") return { action: "none", outcome: "failed", detail: "GitHub previously rejected the secret advisory" };
 
-    const body = renderSecretAdvisory(result);
+    const body = renderSecretAdvisory(result, compared);
     const comment = await api.findComment(scan.repositoryId, scan.number, SECRET_ADVISORY_MARKER);
     // Only a verified numeric ID may enter storage or an edit URL.
     if (comment && (!Number.isSafeInteger(comment.id) || comment.id <= 0)) throw new Error("Invalid advisory ID");

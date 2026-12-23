@@ -3,6 +3,14 @@ import type { GitHubClient, GitHubUser } from "../types/github.js";
 import { observePullRequests, disableWidget, upsertRepository } from "./store.js";
 import { RepoNotFoundError } from "./github.js";
 
+// A webhook changed the stored address after GitHub confirmed it, so this run cannot publish it.
+export class SyncConflictError extends Error {
+    constructor(owner: string, repo: string) {
+        super(`${owner}/${repo} changed while it was syncing, so nothing was stored. Run the sync again.`);
+        this.name = "SyncConflictError";
+    }
+}
+
 export interface SyncSummary {
     repository: string;
     forks: number;
@@ -23,6 +31,7 @@ export async function syncRepository(
     // Keep a database-clock timestamp from before the visibility request so a later private observation wins.
     const { rows: [start] } = await db.query<{ started_at: string }>("SELECT clock_timestamp()::text AS started_at");
     let repoInfo;
+    let address;
     let forks;
     let prs;
     try {
@@ -37,10 +46,13 @@ export async function syncRepository(
             github.listForks(owner, repo),
             github.listForkPullRequests(owner, repo, repoInfo.id),
         ]);
-        // The slug and visibility may have changed during pagination.
+        // The slug and visibility may have changed during pagination. This check confirms the address,
+        // so it outranks webhooks received before it started, but none received later.
+        const { rows: [check] } = await db.query<{ started_at: string }>("SELECT clock_timestamp()::text AS started_at");
         const current = await github.getRepo(owner, repo);
         if (current.private !== false) await disableWidget(db, current.id, { owner, repo });
         if (current.private !== false || current.id !== repoInfo.id) throw new RepoNotFoundError(owner, repo);
+        address = { owner: current.owner, name: current.name, slugObservedAt: check.started_at };
     } catch (error) {
         if (error instanceof RepoNotFoundError) {
             if (repoInfo?.private === false) {
@@ -90,7 +102,12 @@ export async function syncRepository(
             WHERE repository_github_id = $1`, [repoInfo.id, start.started_at]);
 
         // repo upsert lives in store.ts now, sice webhook handlers need the exact same logic
-        const repositoryId = await upsertRepository(client, { ...repoInfo, slugObservedAt: start.started_at, forksCountObservedAt: start.started_at });
+        const stored = await upsertRepository(client, { ...repoInfo, ...address, forksCountObservedAt: start.started_at });
+        // Never report success for an address that a newer webhook kept from being published.
+        if (`${stored.owner}/${stored.name}`.toLowerCase() !== `${address.owner}/${address.name}`.toLowerCase()) {
+            throw new SyncConflictError(owner, repo);
+        }
+        const repositoryId = stored.id;
 
         // only a full sync marks the repo as freshly synced, webhook events only know aboout 1 fork or 1 PR
         await client.query(
@@ -196,7 +213,7 @@ export async function syncRepository(
     }
 
     return {
-        repository: `${repoInfo.owner}/${repoInfo.name}`,
+        repository: `${address.owner}/${address.name}`,
         forks: forks.items.length,
         forkers: people.size,
         pullRequests: prs.items.length,

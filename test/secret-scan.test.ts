@@ -183,7 +183,7 @@ describe.skipIf(!up)("signed webhook -> secret scan", () => {
     const job = { repositoryId: REPO.id, number: 5, headSha: A };
     const pending = await loadPendingScan(pool, job);
     // Simulate the interval between the worker rollback and its deferred update.
-    await startAttempt(pool, pending!);
+    await startAttempt(pool, pending!, randomUUID());
     const latest = await stack.deliver({ updatedAt: "2026-04-02T00:00:00Z" });
     await moveRequestedBase(pool, pending!, C);
     expect((await scan(A)).requested_base_sha).toBe(github.base);
@@ -825,7 +825,26 @@ describe.skipIf(!up)("signed webhook -> secret scan", () => {
       }
     });
 
-    it("posts one comment when two workers run the same scan at once", async () => {
+    // Run the stored scan directly, as a second worker process would.
+    const run = () => runSecretScan({
+      db: pool, enabled: () => true,
+      apiFor: () => createScanClient(github.octokit(), github.octokit(), INSTALLATION, { appId: SCAN_APP_ID, getBotLogin: async () => "spoon[bot]" }),
+    }, { repositoryId: REPO.id, number: 5, headSha: A });
+    const expireClaim = () => pool.query("UPDATE secret_scans SET attempt_expires_at = now() WHERE repository_github_id = $1", [REPO.id]);
+    // Leave a pending repair of an overwritten comment whose ordinary budget is already spent.
+    const grantRepair = async () => {
+      await stack.deliver();
+      await settled(A, "completed");
+      await stack.scanWorker.pause();
+      github.comments[0].body = SECRET_ADVISORY_MARKER;
+      await pool.query("UPDATE secret_scans SET attempts = 6 WHERE repository_github_id = $1", [REPO.id]);
+      await pool.query(`INSERT INTO secret_advisory_edits (repository_github_id, pull_request_number, recover_at)
+        VALUES ($1, 5, now())`, [REPO.id]);
+      await stack.dispatcher.recover();
+      github.requests = [];
+    };
+
+    it("posts one comment when a slow worker overlaps the one that took over", async () => {
       // Hold both runs at the patch read so they reach the publishing lock together.
       enqueueFails = true;
       await stack.close();
@@ -834,17 +853,101 @@ describe.skipIf(!up)("signed webhook -> secret scan", () => {
       let waiting = 0;
       let release!: () => void;
       const both = new Promise<void>((resolve) => { release = resolve; });
-      github.intercept = async (request) => { if (request.includes("/compare/")) { if (++waiting === 2) release(); await both; } };
-      const run = () => runSecretScan({
-        db: pool, enabled: () => true,
-        apiFor: () => createScanClient(github.octokit(), github.octokit(), INSTALLATION, { appId: SCAN_APP_ID, getBotLogin: async () => "spoon[bot]" }),
-      }, { repositoryId: REPO.id, number: 5, headSha: A });
-      await Promise.all([run(), run()]);
+      let second: ReturnType<typeof run> | undefined;
+      github.intercept = async (request) => {
+        if (!request.includes("/compare/")) return;
+        if (++waiting === 2) release();
+        else { await expireClaim(); second = run(); }
+        await both;
+      };
+      await run();
+      await second;
       expect(await run()).toEqual({ retry: false }); // nothing is left to do afterwards
       expect(github.count("GET /repositories/" + REPO.id + "/issues/5/comments")).toBe(1);
       expect((await scan(A)).status).toBe("completed");
       expect(github.comments).toHaveLength(1);
       expect(github.count("POST")).toBe(1);
+    });
+
+    it.each(["recovered repair", "fifth attempt"])("does not let a duplicate run cancel a running %s", async (kind) => {
+      if (kind === "recovered repair") await grantRepair();
+      else {
+        await stack.scanWorker.pause();
+        await stack.deliver();
+        await pool.query("UPDATE secret_scans SET attempts = 4 WHERE repository_github_id = $1", [REPO.id]);
+      }
+      const { attempts } = await scan(A);
+      let duplicate: unknown;
+      github.intercept = async (request) => {
+        if (!request.includes("/compare/")) return;
+        duplicate = await run();
+        expect(await scan(A)).toMatchObject({ status: "pending", attempts: attempts + 1 });
+      };
+      expect(await run()).toEqual({ retry: false });
+      expect(duplicate).toEqual({ retry: true, attempt: 1 });
+      expect(await scan(A)).toMatchObject({ status: "completed", attempts: attempts + 1, attempt_owner: null });
+      expect(github.comments[0].body).toContain("src/a.ts");
+    });
+
+    it("lets a worker waiting to publish finish before an exhausted duplicate can close the scan", async () => {
+      await stack.scanWorker.pause();
+      await stack.deliver();
+      await pool.query("UPDATE secret_scans SET attempts = 4 WHERE repository_github_id = $1", [REPO.id]);
+      const waiting = (count: number) => vi.waitFor(async () => expect((await pool.query(`SELECT 1 FROM pg_stat_activity
+        WHERE datname = current_database() AND wait_event_type = 'Lock' AND query LIKE '%secret_scan_pull_requests%'`)).rowCount).toBe(count), 5000);
+      const other = await pool.connect(); // stands in for a scan of another head that is publishing
+      let runs: Array<ReturnType<typeof run>> = [];
+      try {
+        await other.query("BEGIN");
+        await other.query("SELECT 1 FROM secret_scan_pull_requests WHERE repository_github_id = $1 FOR UPDATE", [REPO.id]);
+        runs = [run()];
+        await waiting(1);
+        await expireClaim();
+        runs.push(run());
+        await waiting(2);
+      } finally {
+        await other.query("COMMIT");
+        other.release();
+        await Promise.all(runs);
+      }
+      expect(await scan(A)).toMatchObject({ status: "completed", attempts: 6 });
+      expect(github.count("POST")).toBe(1);
+    });
+
+    it("resumes a granted repair after its worker dies, but not forever", async () => {
+      await grantRepair();
+      const job = { repositoryId: REPO.id, number: 5, headSha: A };
+      const die = async () => { await startAttempt(pool, (await loadPendingScan(pool, job))!, randomUUID()); };
+      await die();
+      expect(await run()).toEqual({ retry: true, attempt: 1 }); // the claim still counts as running
+      await expireClaim();
+      expect(await run()).toEqual({ retry: false });
+      expect(await scan(A)).toMatchObject({ status: "completed", attempts: 8 });
+      expect(github.comments[0].body).toContain("src/a.ts");
+
+      await grantRepair();
+      for (let i = 0; i < 3; i++) { await die(); await expireClaim(); }
+      expect(await run()).toMatchObject({ retry: false, terminal: true });
+      expect((await scan(A)).status).toBe("failed");
+      expect(github.requests).toEqual([]);
+    });
+
+    it("does not let a worker that lost its claim close the scan", async () => {
+      await stack.scanWorker.pause();
+      await stack.deliver();
+      const pending = (await loadPendingScan(pool, { repositoryId: REPO.id, number: 5, headSha: A }))!;
+      const [slow, next] = [randomUUID(), randomUUID()];
+      await startAttempt(pool, pending, slow);
+      await expireClaim();
+      await startAttempt(pool, pending, next);
+      expect(await closeScan(pool, { ...pending, owner: slow }, "failed", "late")).toBe(false);
+      expect(await closeScan(pool, { ...pending, owner: next }, "failed", "current")).toBe(true);
+    });
+
+    it("names the comparison an advisory covers", async () => {
+      await stack.deliver();
+      await settled(A, "completed");
+      expect(github.comments[0].body).toContain(`commit \`${A.slice(0, 12)}\` against base \`${github.base.slice(0, 12)}\``);
     });
   });
 

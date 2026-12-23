@@ -68,7 +68,7 @@ Run `pnpm sync OWNER/REPO` to backfill and enable the card for a public reposito
 ![Fork stats](https://your-host/widget/OWNER/REPO.svg)
 ```
 
-Add `?theme=light` for the light theme. Install the GitHub App on the tracked repository and subscribe to fork, pull request, and repository events for future activity and visibility changes. Run the sync again for existing repositories after upgrading from a version that did not verify visibility. The sync reports partial coverage when the fork or PR listing reaches its page cap. Webhook jobs never carry text that looks like a credential, including a repository name. If a repository is renamed to such a name, Spoon retires the old address when it next stores a fork or processes an eligible fork PR (opened, reopened, closed or edited). A synchronize event returns before the repository update. Spoon cannot learn the new address from these events. The card stays offline until you run `pnpm sync NEW_OWNER/NEW_NAME`.
+Add `?theme=light` for the light theme. Install the GitHub App on the tracked repository and subscribe to fork, pull request, and repository events for future activity and visibility changes. Run the sync again for existing repositories after upgrading from a version that did not verify visibility. The sync reports partial coverage when the fork or PR listing reaches its page cap. If a webhook changes the stored address while a sync is finishing, the sync stores nothing and asks you to run it again. Webhook jobs never carry text that looks like a credential, including a repository name. If a repository is renamed to such a name, Spoon retires the old address when it next stores a fork or processes an eligible fork PR (opened, reopened, closed or edited). A synchronize event returns before the repository update. Spoon cannot learn the new address from these events. The card stays offline until you run `pnpm sync NEW_OWNER/NEW_NAME`.
 
 ## How the pieces fit
 
@@ -82,7 +82,7 @@ An unacknowledged queue submission remains eligible for GitHub redelivery under 
 
 ## Secret scanning
 
-Off by default. With `SECRET_SCANNING_ENABLED=true` and a configured GitHub App, the worker scans lines added by open public PRs when they are opened, reopened or pushed to. Drafts and same-repository PRs are included. It posts one comment per PR and edits that comment as findings change.
+Off by default. With `SECRET_SCANNING_ENABLED=true` and a configured GitHub App, the worker scans lines added by open public PRs when they are opened, reopened or pushed to. Drafts and same-repository PRs are included. It posts one comment per PR and edits that comment when a later scan has something to report. The comment names the head and base commits it covers.
 
 - It matches known credential formats only and never tests whether one works.
 - Source and matched values stay in memory. PostgreSQL keeps identifiers, status and counts in `secret_scans`, and Redis jobs carry identifiers only.
@@ -92,7 +92,7 @@ Off by default. With `SECRET_SCANNING_ENABLED=true` and a configured GitHub App,
 - Rate limits on scan reads and secret advisory writes delay only that scan. Scans still respect installation cooldowns set by other advisories.
 - Set the switch to `false` and restart the worker to stop. Existing comments stay, and unfinished scans wait in PostgreSQL.
 
-In `secret_scans`, `blocked` means access must change first (private repository, missing grant, suspended App), `failed` means the retry budget ran out (five attempts plus one repair attempt for an outstanding posted advisory), and `superseded` means the PR closed or the head or base changed. If an abandoned comment edit surfaces after completion, recovery grants one more attempt for that edit and preserves the attempt count. After fixing the cause, push again or reopen the PR to request a new scan. If GitHub rejected the comment itself, first release it with `recover_pr_warning` (below) and the marker `<!-- spoon:potential-secrets -->`. If a delivery's `secret-scan` outcome stays `unresolved`, the worker stopped or lost contact while posting, and Spoon will not risk a duplicate. Follow the `confirmed-unsent` steps below with the same marker.
+In `secret_scans`, `blocked` means access must change first (private repository, missing grant, suspended App), `failed` means the retry budget ran out (five attempts plus one repair for an outstanding posted advisory), and `superseded` means the PR closed or the head or base changed. If an abandoned comment edit surfaces after completion, recovery grants one more repair for that edit and preserves the attempt count. Once the normal attempts are used up, a repair that fails is final, and one whose worker died may start again, up to three starts in total. Only one worker runs an attempt at a time, and a dead worker's claim expires after two minutes. After fixing the cause, push again or reopen the PR to request a new scan. If GitHub rejected the comment itself, first release it with `recover_pr_warning` (below) and the marker `<!-- spoon:potential-secrets -->`. If a delivery's `secret-scan` outcome stays `unresolved`, the worker stopped or lost contact while posting, and Spoon will not risk a duplicate. Follow the `confirmed-unsent` steps below with the same marker.
 
 ## Local verification
 

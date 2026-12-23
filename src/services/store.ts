@@ -77,8 +77,9 @@ export async function recordPrivateRepository(client: pg.PoolClient, githubId: n
 }
 
 // insert or update a repo and return the internal id for it
+// also returns the address that was kept, which a newer observation may have decided
 // decided to store it here instead of copy pasting it into the REST sync and webhandlers
-export async function upsertRepository(db: pg.PoolClient, repo: RepoRecord): Promise<string> {
+export async function upsertRepository(db: pg.PoolClient, repo: RepoRecord): Promise<{ id: string; owner: string; name: string }> {
     // Both ingestion paths run inside a transaction. Competing claims for this
     // slug wait for commit, including when neither writer has inserted a repo yet.
     const { rows: [claim] } = await db.query<{ digest: Buffer }>(
@@ -120,7 +121,7 @@ export async function upsertRepository(db: pg.PoolClient, repo: RepoRecord): Pro
 
     // Keep a newer total. Without timestamps to order two snapshots, preserve the higher count.
     // Incrementing the revision in this transaction publishes the updated rows to both themes.
-    const result = await db.query<{ id: string }>(
+    const result = await db.query<{ id: string; owner: string; name: string }>(
     `INSERT INTO repositories (github_id, owner, name, forks_count, forks_count_observed_at, slug_observed_at)
         VALUES ($1, $2, $3, $4, date_trunc('second', $5::timestamptz), $8)
         ON CONFLICT (github_id) DO UPDATE SET
@@ -144,12 +145,12 @@ export async function upsertRepository(db: pg.PoolClient, repo: RepoRecord): Pro
         forks_count_observed_at = GREATEST(EXCLUDED.forks_count_observed_at, repositories.forks_count_observed_at),
         widget_revision = repositories.widget_revision + 1,
         updated_at = now()
-        RETURNING id`,
+        RETURNING id, owner, name`,
     [repo.id, repo.owner, repo.name, repo.forksCount ?? null, repo.forksCount == null ? null : repo.forksCountObservedAt ?? null, filtered, repo.slugDigest ?? null, repo.slugObservedAt]
     );
     // No durable lock state. Rollback also undoes the initial insert on failure.
     await db.query("DELETE FROM repository_slug_claims WHERE digest = $1", [claim.digest]);
-    return result.rows[0].id;
+    return result.rows[0];
 }
 
 // insert or update one person and return our internal id for them.

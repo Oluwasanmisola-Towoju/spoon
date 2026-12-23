@@ -1,10 +1,11 @@
+import { randomUUID } from "node:crypto";
 import type pg from "pg";
 import type { LivePullRequest } from "../types/github.js";
 import type { SecretScanJob } from "../types/secret-scan.js";
 import { CommentRateLimitError, CommentRejectedError, installationDeadline } from "./pr-checks.js";
 import type { ScanClient } from "./scan-client.js";
 import { applyAdvisory, planAdvisory, UnconfirmedPostError, type AdvisoryResult } from "./secret-advisory-delivery.js";
-import { closeScan, completeScan, loadPendingScan, lockPullRequest, moveRequestedBase, needsRepair, requestScan, trackEdit, startAttempt, type PendingScan } from "./secret-scan-store.js";
+import { closeScan, completeScan, loadPendingScan, lockPullRequest, MAX_REPAIR_STARTS, moveRequestedBase, needsRepair, releaseAttempt, requestScan, trackEdit, startAttempt, type PendingScan } from "./secret-scan-store.js";
 import { SECRET_ADVISORY_MARKER } from "./secret-advisory.js";
 import { scanPullRequest } from "./secret-scanner.js";
 import { recordDeliveryWarning, withTransaction, type Queryable } from "./store.js";
@@ -41,18 +42,31 @@ async function checkEligibility(api: ScanClient, scan: PendingScan, enabled: () 
 }
 
 // Run one scan from its stored request. Every step can safely run again.
-export async function runSecretScan({ db, apiFor, enabled }: SecretScanDependencies, job: SecretScanJob): Promise<ScanOutcome> {
+export async function runSecretScan(dependencies: SecretScanDependencies, job: SecretScanJob): Promise<ScanOutcome> {
+    const { db, enabled } = dependencies;
     if (!enabled()) return { retry: false }; // the row stays pending until the feature returns
-    const scan = await loadPendingScan(db, job);
-    if (!scan) return { retry: false };
+    const pending = await loadPendingScan(db, job);
+    if (!pending) return { retry: false };
 
     // Waiting out a known cooldown costs no attempt because no request was made.
-    const cooldown = await installationDeadline(db, scan.installationId);
+    const cooldown = await installationDeadline(db, pending.installationId);
     if (cooldown) return { retry: true, attempt: 1, retryAt: cooldown };
 
-    const started = await startAttempt(db, scan);
-    if (!started) return { retry: false }; // completed or replaced before this worker started
-    const { attempts: attempt, recovered } = started;
+    const scan = { ...pending, owner: randomUUID() };
+    const started = await startAttempt(db, scan, scan.owner);
+    // Another worker is running it, or it just changed. Look again shortly, at no cost to the budget.
+    if (!started) return { retry: true, attempt: 1 };
+    try {
+        return await runAttempt(dependencies, job, scan, started);
+    } finally {
+        // A lost release only delays the next attempt until the claim expires.
+        await releaseAttempt(db, scan).catch(() => console.error("[worker] secret scan claim was not released"));
+    }
+}
+
+// Carry out one claimed attempt.
+async function runAttempt({ db, apiFor, enabled }: SecretScanDependencies, job: SecretScanJob, scan: PendingScan,
+    { attempts: attempt, recovered }: { attempts: number; recovered: boolean }): Promise<ScanOutcome> {
     const retry = { retry: true, attempt } as const;
     // Report under this advisory's own name on the webhook delivery that asked for the scan.
     const report = async (outcome: string, detail: string, target: Queryable = db) => {
@@ -62,12 +76,15 @@ export async function runSecretScan({ db, apiFor, enabled }: SecretScanDependenc
     // Finish a scan that cannot produce a result, unless a newer event asked for it again.
     const close = async (status: "superseded" | "blocked" | "failed", detail: string, outcome = status === "superseded" ? "skipped" : "failed"): Promise<ScanOutcome> => {
         return withTransaction(db, async (client) => {
+            // A worker already waiting to publish goes first, even if its claim expired in that queue.
+            await lockPullRequest(client, scan);
             if (!await closeScan(client, scan, status, detail)) return retry;
             await report(outcome, detail, client);
             return { retry: false, terminal: status !== "superseded" };
         });
     };
-    if (!recovered && attempt > MAX_ATTEMPTS && (attempt > MAX_ATTEMPTS + 1 || !await needsRepair(db, scan))) return close("failed", "retry budget exhausted");
+    // Beyond the normal budget a failure closes the scan below, so only a dead worker leaves a start here.
+    if (!recovered && attempt > MAX_ATTEMPTS && (attempt > MAX_ATTEMPTS + MAX_REPAIR_STARTS || !await needsRepair(db, scan))) return close("failed", "retry budget exhausted");
 
     const stop = async (state: Exclude<Eligibility, { kind: "eligible" }>): Promise<ScanOutcome> => {
         if (state.kind === "disabled") return { retry: false };
@@ -123,7 +140,7 @@ export async function runSecretScan({ db, apiFor, enabled }: SecretScanDependenc
                 await client.query("COMMIT");
                 return retry;
             }
-            const plan = await planAdvisory(db, api, scan, result);
+            const plan = await planAdvisory(db, api, scan, result, before.live);
             // Confirm the pinned comparison is still live just before any write.
             const after = await checkEligibility(api, scan, enabled);
             let advisory: AdvisoryResult | undefined;
