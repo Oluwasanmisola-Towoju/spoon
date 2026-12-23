@@ -22,19 +22,40 @@ const scanEventSchema = z.object({
     pull_request: z.object({
         number: z.number().int().positive(),
         state: z.literal("open"),
+        updated_at: z.string(),
         head: z.object({ sha: headShaSchema }),
         base: z.object({ sha: headShaSchema.optional(), repo: z.object({ id: z.number().int().positive() }) }),
     }),
 });
 
 // Runs inside the webhook's transaction, so a stored event can never lose its scan request.
-export async function requestScanForEvent(client: pg.PoolClient, payload: unknown, deliveryId: string, fresher: boolean): Promise<void> {
+export async function requestScanForEvent(client: pg.PoolClient, payload: unknown, deliveryId: string, advanced: boolean): Promise<void> {
     const event = scanEventSchema.safeParse(payload);
     if (!event.success) return; // any other event leaves the added lines unchanged
     const { installation, pull_request: pr } = event.data;
+    // Metadata-only edits do not supersede a delayed push.
+    if (event.data.action === "edited" && !event.data.changes?.base) return;
     // Serialize changes with the worker's final eligibility check and GitHub write.
     const scan = { repositoryId: pr.base.repo.id, number: pr.number, headSha: pr.head.sha };
     await lockPullRequest(client, scan);
+    // Before the first scan observation on upgrade, retain the legacy guard for existing requests.
+    const { rows: [order] } = await client.query<{ older: boolean; newer: boolean | null }>(
+        `SELECT comparison_updated_at > $3 AS older, comparison_updated_at < $3 AS newer
+         FROM secret_scan_pull_requests WHERE repository_github_id = $1 AND pull_request_number = $2`,
+        [scan.repositoryId, scan.number, pr.updated_at]);
+    if (order.older) return;
+    // An older delivery must not seed a misleading baseline for a pre-upgrade
+    // pending comparison. Its exact event time cannot be recovered from stats.
+    if (order.newer === null && !advanced) {
+        const existing = await client.query(`SELECT 1 FROM secret_scans
+            WHERE repository_github_id = $1 AND pull_request_number = $2 AND status = 'pending' LIMIT 1`,
+            [scan.repositoryId, scan.number]);
+        if (existing.rowCount) return;
+    }
+    const fresher = order.newer ?? advanced;
+    if (order.newer !== false) await client.query(
+        `UPDATE secret_scan_pull_requests SET comparison_updated_at = $3
+         WHERE repository_github_id = $1 AND pull_request_number = $2`, [scan.repositoryId, scan.number, pr.updated_at]);
     // Edits never enqueue work. A retarget only invalidates the exact old comparison,
     // so a delayed edit cannot supersede a result for a different base.
     if (event.data.action === "edited") {
@@ -118,8 +139,9 @@ export async function moveRequestedBase(db: Queryable, scan: PendingScan, baseSh
 export async function closeScan(db: Queryable, scan: PendingScan, status: "superseded" | "blocked" | "failed", detail: string): Promise<boolean> {
     const closed = await db.query(
         `UPDATE secret_scans SET status = $4, detail = $5, finished_at = now()
-         WHERE repository_github_id = $1 AND pull_request_number = $2 AND head_sha = $3 AND status = 'pending' AND requests = $6`,
-        [...keyOf(scan), status, detail, scan.requests],
+         WHERE repository_github_id = $1 AND pull_request_number = $2 AND head_sha = $3 AND status = 'pending' AND requests = $6
+           AND requested_base_sha IS NOT DISTINCT FROM $7`,
+        [...keyOf(scan), status, detail, scan.requests, scan.requestedBaseSha],
     );
     return closed.rowCount === 1;
 }
@@ -129,7 +151,7 @@ export async function lockPullRequest(client: pg.PoolClient, scan: SecretScanJob
     await client.query(`INSERT INTO secret_scan_pull_requests (repository_github_id, pull_request_number)
         VALUES ($1, $2) ON CONFLICT DO NOTHING`, [scan.repositoryId, scan.number]);
     await client.query(`SELECT 1 FROM secret_scan_pull_requests
-        WHERE repository_github_id = $1 AND pull_request_number = $2 FOR UPDATE`, [scan.repositoryId, scan.number]);
+        WHERE repository_github_id = $1 AND pull_request_number = $2 FOR NO KEY UPDATE`, [scan.repositoryId, scan.number]);
 }
 
 // Store counts only. The caller has confirmed that this head is still live.
@@ -152,6 +174,46 @@ export async function completeScan(client: pg.PoolClient, scan: PendingScan, res
     await client.query(`UPDATE pull_request_warnings SET updating = FALSE
         WHERE repository_github_id = $1 AND pull_request_number = $2 AND marker = $3`, [scan.repositoryId, scan.number, SECRET_ADVISORY_MARKER]);
     return rows[0].delivery_id;
+}
+
+// A PATCH can outlive its transaction. Record each one independently so a newer
+// worker cannot acknowledge it. The timeout also covers a crash before cleanup.
+export async function trackEdit(db: Queryable, scan: SecretScanJob): Promise<string> {
+    const { rows } = await db.query<{ id: string }>(
+        `INSERT INTO secret_advisory_edits (repository_github_id, pull_request_number)
+         VALUES ($1, $2) RETURNING id`, [scan.repositoryId, scan.number]);
+    return rows[0].id;
+}
+
+// Consume abandoned edits atomically under the same PR lock as publication.
+// A pending comparison already has a worker. Otherwise revisit the latest result.
+async function recoverEdits(db: Queryable): Promise<void> {
+    await db.query(`WITH expired AS (
+        SELECT e.id FROM secret_advisory_edits e JOIN secret_scan_pull_requests p
+          USING (repository_github_id, pull_request_number)
+        WHERE e.recover_at <= now() ORDER BY e.id LIMIT 500 FOR UPDATE OF e, p SKIP LOCKED
+    ), repair AS (
+        DELETE FROM secret_advisory_edits WHERE id IN (SELECT id FROM expired)
+        RETURNING repository_github_id, pull_request_number
+    ), dirty AS (
+        UPDATE pull_request_warnings w SET updating = TRUE FROM repair r
+        WHERE w.repository_github_id = r.repository_github_id AND w.pull_request_number = r.pull_request_number
+          AND w.marker = $1 RETURNING w.repository_github_id, w.pull_request_number
+    )
+    UPDATE secret_scans s SET status = 'pending', finished_at = NULL, requested_at = now(), requests = requests + 1
+    FROM dirty JOIN secret_scan_pull_requests p USING (repository_github_id, pull_request_number)
+    WHERE s.repository_github_id = p.repository_github_id AND s.pull_request_number = p.pull_request_number
+      AND s.head_sha = p.scanned_head_sha AND s.status = 'completed'
+      AND NOT EXISTS (SELECT FROM secret_scans other WHERE other.repository_github_id = s.repository_github_id
+          AND other.pull_request_number = s.pull_request_number AND other.status = 'pending')`, [SECRET_ADVISORY_MARKER]);
+}
+
+// Reserve one additional attempt only for a posted advisory awaiting reconciliation.
+export async function needsRepair(db: Queryable, scan: SecretScanJob): Promise<boolean> {
+    const result = await db.query(`SELECT 1 FROM pull_request_warnings
+        WHERE repository_github_id = $1 AND pull_request_number = $2 AND marker = $3 AND updating AND state = 'posted'`,
+        [scan.repositoryId, scan.number, SECRET_ADVISORY_MARKER]);
+    return result.rowCount === 1;
 }
 
 export interface ScanDispatcher {
@@ -184,6 +246,9 @@ export function createScanDispatcher(db: Queryable, queue: SecretScanQueue): Sca
     };
     return {
         dispatch: (deliveryId) => enqueue(deliveryId),
-        recover: () => enqueue(null), // finds scans whose job was lost or never queued
+        async recover() {
+            await recoverEdits(db);
+            await enqueue(null);
+        },
     };
 }

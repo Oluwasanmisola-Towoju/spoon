@@ -11,7 +11,7 @@ import { createWebhookQueue } from "../src/queue/webhook-queue.js";
 import { createScanClient } from "../src/services/scan-client.js";
 import { SECRET_ADVISORY_MARKER } from "../src/services/secret-advisory.js";
 import { runSecretScan } from "../src/services/secret-scan.js";
-import { createScanDispatcher, loadPendingScan, moveRequestedBase, startAttempt } from "../src/services/secret-scan-store.js";
+import { closeScan, createScanDispatcher, loadPendingScan, moveRequestedBase, startAttempt } from "../src/services/secret-scan-store.js";
 import { createSecretScanWorker } from "../src/workers/secret-scan-worker.js";
 import { createWebhookWorker } from "../src/workers/webhook-worker.js";
 import { fakeGitHub, SCAN_APP_ID } from "./fixtures/fake-github.js";
@@ -139,6 +139,32 @@ describe.skipIf(!up)("signed webhook -> secret scan", () => {
     await stack.deliver({ action, closed: action === "closed" });
     expect(await scan(A)).toBeUndefined();
     expect(github.requests).toEqual([]);
+  });
+
+  it("accepts a delayed push after a metadata-only edit", async () => {
+    await stack.scanWorker.pause();
+    await stack.deliver({ action: "edited", updatedAt: "2026-04-03T00:00:00Z" });
+    const id = await stack.deliver({ action: "synchronize" });
+    expect(await scan(A)).toMatchObject({ status: "pending", delivery_id: id });
+  });
+
+  it("keeps a pending comparison from before the migration across two delayed pushes", async () => {
+    await stack.scanWorker.pause();
+    const latest = await stack.deliver({ baseSha: C, updatedAt: "2026-04-03T00:00:00Z" });
+    // An upgraded PR has a stats observation but no separate comparison timestamp yet.
+    await pool.query("UPDATE secret_scan_pull_requests SET comparison_updated_at = NULL WHERE repository_github_id = $1", [REPO.id]);
+    await stack.deliver({ baseSha: B });
+    await stack.deliver({ baseSha: B, updatedAt: "2026-04-02T00:00:00Z" });
+    expect(await scan(A)).toMatchObject({ delivery_id: latest, requested_base_sha: C });
+  });
+
+  it("refuses a stale close after another worker retargets", async () => {
+    await stack.scanWorker.pause();
+    await stack.deliver();
+    const pending = await loadPendingScan(pool, { repositoryId: REPO.id, number: 5, headSha: A });
+    await moveRequestedBase(pool, pending!, B);
+    expect(await closeScan(pool, pending!, "superseded", "pull request base changed")).toBe(false);
+    expect(await scan(A)).toMatchObject({ status: "pending", requested_base_sha: B });
   });
 
   it("only lets a fresher webhook replace an unattempted comparison", async () => {
@@ -314,6 +340,7 @@ describe.skipIf(!up)("signed webhook -> secret scan", () => {
         (SELECT json_agg(t) FROM repositories t) AS repositories,
         (SELECT json_agg(t) FROM repository_widget_visibility t) AS repository_widget_visibility,
         (SELECT json_agg(t) FROM schema_migrations t) AS schema_migrations,
+        (SELECT json_agg(t) FROM secret_advisory_edits t) AS secret_advisory_edits,
         (SELECT json_agg(t) FROM secret_scan_pull_requests t) AS secret_scan_pull_requests,
         (SELECT json_agg(t) FROM secret_scans t) AS secret_scans,
         (SELECT json_agg(t) FROM webhook_deliveries t) AS webhook_deliveries,
@@ -385,19 +412,19 @@ describe.skipIf(!up)("signed webhook -> secret scan", () => {
       await settled(A, "completed");
       expect(await deliveryOutcome(id)).toBe("skipped");
       await push(B);
-      github.moreFiles = true;
       await settled(B, "completed");
+      expect((await scan(B)).complete).toBe(false);
       expect(github.requests.filter((request) => !request.startsWith("GET"))).toEqual([]);
     });
 
     it("discloses an incomplete scan on an existing advisory without resolving it", async () => {
       await stack.deliver();
       await settled(A, "completed");
-      github.moreFiles = true;
       await push(B);
       await settled(B, "completed");
       expect(github.comments).toHaveLength(1);
       expect(github.comments[0].body).toContain("does not mean earlier findings are resolved");
+      expect(github.comments[0].body).toContain("Incomplete scan");
     });
 
     it("leaves an existing advisory unchanged after a complete clean scan", async () => {
@@ -422,6 +449,56 @@ describe.skipIf(!up)("signed webhook -> secret scan", () => {
       expect(github.comments).toHaveLength(1);
       expect(github.comments[0].body).toContain("src/b.ts");
       expect([github.count("POST"), github.count("PATCH")]).toEqual([1, 0]);
+    });
+
+    it("corrects stale findings when the head changes to clean during publication", async () => {
+      github.afterWrite = () => {
+        github.head = B;
+        github.files = [];
+        github.addFile("clean.ts", "ok");
+      };
+      await stack.deliver();
+      await settled(B, "completed");
+      expect(github.comments[0].body).toContain("latest scan found no potential credentials");
+    });
+
+    it("repairs a retarget during the fifth attempt without resetting the budget", async () => {
+      github.intercept = request => {
+        if (request.includes("/compare/") && github.count("/compare/") < 5) throw new Error("offline");
+      };
+      github.afterWrite = () => {
+        github.base = B;
+        github.files = [];
+        github.addFile("new.ts", TOKEN);
+      };
+      await stack.deliver();
+      await vi.waitFor(async () => expect((await scan(A)).attempts).toBeGreaterThanOrEqual(5), 4000);
+      await vi.waitFor(async () => expect((await scan(A)).status).not.toBe("pending"), 4000);
+      expect(await scan(A)).toMatchObject({ status: "completed", attempts: 6, base_sha: B });
+      expect(github.comments[0].body).toContain("new.ts");
+    });
+
+    it("stops after one unsuccessful repair even if the advisory stays dirty", async () => {
+      github.intercept = request => {
+        if (request.includes("/compare/") && github.count("/compare/") !== 5) throw new Error("offline");
+      };
+      github.afterWrite = () => { github.base = B; };
+      await stack.deliver();
+      expect(await settled(A, "failed")).toMatchObject({ attempts: 6, requested_base_sha: B });
+      expect(github.count("POST")).toBe(1);
+    });
+
+    it("retries a limited edit without deferring unrelated advisories", async () => {
+      await stack.deliver();
+      await settled(A, "completed");
+      github.intercept = request => {
+        if (request.startsWith("PATCH") && github.count("PATCH") === 1) {
+          return Response.json({}, { status: 429, headers: { "retry-after": "1" } });
+        }
+      };
+      await push(B, ["edit.ts", TOKEN]);
+      expect((await settled(B, "completed")).attempts).toBe(2);
+      expect((await pool.query("SELECT 1 FROM installation_comment_cooldowns WHERE installation_id = $1", [INSTALLATION])).rowCount).toBe(0);
     });
 
     it("follows up when the head moves while the comment is being posted", async () => {
@@ -489,6 +566,7 @@ describe.skipIf(!up)("signed webhook -> secret scan", () => {
       expect((await settled(A, "completed")).attempts).toBe(2);
       expect(github.comments).toHaveLength(1);
       expect(github.count("POST")).toBe(2);
+      expect((await pool.query("SELECT 1 FROM installation_comment_cooldowns WHERE installation_id = $1", [INSTALLATION])).rowCount).toBe(0);
     });
 
     it("blocks without retrying when GitHub rejects the comment", async () => {
@@ -676,6 +754,34 @@ describe.skipIf(!up)("signed webhook -> secret scan", () => {
       expect(github.count("/compare/")).toBe(1);
       expect(github.comments).toHaveLength(1);
     });
+
+    it("repairs a late PATCH after its lock is lost and another head completes", async () => {
+      await stack.deliver();
+      await settled(A, "completed");
+      let release!: () => void;
+      const held = new Promise<void>(resolve => { release = resolve; });
+      let lost = false;
+      github.intercept = async request => {
+        if (!request.startsWith("PATCH") || lost) return;
+        // Drop only the worker that just verified its publication lock.
+        const killed = await pool.query(`SELECT pg_terminate_backend(pid) FROM pg_stat_activity
+          WHERE state = 'idle in transaction' AND datname = current_database() AND query = 'SELECT 1 /* secret advisory lock */'`);
+        lost = killed.rowCount === 1;
+        await held;
+      };
+      try {
+        await push(B, ["late.ts", TOKEN]);
+        await vi.waitFor(() => expect(lost).toBe(true), 3000);
+        await push(C, ["current.ts", TOKEN]);
+        await settled(C, "completed");
+      } finally {
+        release();
+      }
+      await vi.waitFor(() => {
+        expect(github.count("PATCH")).toBeGreaterThanOrEqual(3);
+        expect(github.comments[0].body).toContain("current.ts");
+      }, 3500);
+    }, 12000);
 
     it("survives losing its database connection while publishing", async () => {
       const uncaught: unknown[] = [];

@@ -35,6 +35,21 @@ const prState = async () =>
   (await pool.query("SELECT state, merged_at, title, forker_id FROM pull_requests WHERE github_id = 7300001")).rows[0];
 
 describe("fork events", () => {
+  it("preserves a synced successor when a filtered delivery waits in the queue", async () => {
+    const name = "gh" + "p_" + "a".repeat(36);
+    const deliveryId = "handler-test-delayed";
+    const successor = 7499883;
+    try {
+      await pool.query("INSERT INTO webhook_deliveries (delivery_id, event) VALUES ($1, 'fork')", [deliveryId]);
+      await pool.query("INSERT INTO repositories (github_id, owner, name) VALUES ($1,$2,$3)", [successor, DEMO_REPO.owner, name]);
+      const payload = webhookJobPayload("fork", forkEvent({ repo: { ...DEMO_REPO, name } }));
+      await processWebhook(pool, { deliveryId, event: "fork", payload });
+      expect((await pool.query("SELECT 1 FROM repositories WHERE github_id = $1", [successor])).rowCount).toBe(1);
+    } finally {
+      await pool.query("DELETE FROM repositories WHERE github_id = $1", [successor]);
+    }
+  });
+
   it.each(["fork", "pull_request"])("keeps the synced slug and reclaims it on a filtered %s", async event => {
     const name = "gh" + "p_" + "a".repeat(36);
     const successor = 7499883;

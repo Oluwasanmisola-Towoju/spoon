@@ -24,6 +24,7 @@ export interface RepoRecord {
     owner: string;
     name: string;
     slugDigest?: string;
+    slugObservedAt: string;
     forksCount?: number | null;
     forksCountObservedAt?: string;
 }
@@ -84,10 +85,10 @@ export async function upsertRepository(db: Queryable, repo: RepoRecord): Promise
     if (filtered) {
         if (repo.slugDigest) {
             await db.query(
-                `DELETE FROM repositories WHERE github_id <> $1
+                `DELETE FROM repositories WHERE github_id <> $1 AND slug_observed_at < $4
                  AND ($2 = '[redacted]' OR lower(owner) = lower($2))
                  AND sha256(convert_to(lower(owner || '/' || name), 'UTF8')) = decode($3, 'hex')`,
-                [repo.id, repo.owner, repo.slugDigest],
+                [repo.id, repo.owner, repo.slugDigest, repo.slugObservedAt],
             );
         }
         repo = { ...repo, name: `[redacted-${repo.id}]` };
@@ -103,14 +104,15 @@ export async function upsertRepository(db: Queryable, repo: RepoRecord): Promise
     // Keep a newer total. Without timestamps to order two snapshots, preserve the higher count.
     // Incrementing the revision in this transaction publishes the updated rows to both themes.
     const result = await db.query<{ id: string }>(
-    `INSERT INTO repositories (github_id, owner, name, forks_count, forks_count_observed_at)
-        VALUES ($1, $2, $3, $4, date_trunc('second', $5::timestamptz))
+    `INSERT INTO repositories (github_id, owner, name, forks_count, forks_count_observed_at, slug_observed_at)
+        VALUES ($1, $2, $3, $4, date_trunc('second', $5::timestamptz), $8)
         ON CONFLICT (github_id) DO UPDATE SET
+        slug_observed_at = GREATEST(repositories.slug_observed_at, EXCLUDED.slug_observed_at),
         -- Keep a synced address unless the digest proves the repository moved.
         (owner, name) = (
             SELECT CASE WHEN keep_slug THEN repositories.owner ELSE EXCLUDED.owner END,
                    CASE WHEN keep_slug THEN repositories.name ELSE EXCLUDED.name END
-            FROM (SELECT $6::boolean AND ($7::text IS NULL OR
+            FROM (SELECT $6::boolean AND (EXCLUDED.slug_observed_at <= repositories.slug_observed_at OR $7::text IS NULL OR
                 sha256(convert_to(lower(repositories.owner || '/' || repositories.name), 'UTF8')) = decode($7, 'hex')
             ) AS keep_slug) decision
         ),
@@ -126,7 +128,7 @@ export async function upsertRepository(db: Queryable, repo: RepoRecord): Promise
         widget_revision = repositories.widget_revision + 1,
         updated_at = now()
         RETURNING id`,
-    [repo.id, repo.owner, repo.name, repo.forksCount ?? null, repo.forksCount == null ? null : repo.forksCountObservedAt ?? null, filtered, repo.slugDigest ?? null]
+    [repo.id, repo.owner, repo.name, repo.forksCount ?? null, repo.forksCount == null ? null : repo.forksCountObservedAt ?? null, filtered, repo.slugDigest ?? null, repo.slugObservedAt]
     );
     return result.rows[0].id;
 }

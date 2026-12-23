@@ -22,14 +22,14 @@ export interface AdvisoryResult {
 const claimKey = (scan: PendingScan) => [scan.repositoryId, scan.number, SECRET_ADVISORY_MARKER];
 
 export async function planAdvisory(db: pg.Pool, api: AdvisoryCommentApi, scan: PendingScan, result: PullRequestScan): Promise<AdvisoryPlan> {
-    const { rows } = await db.query<{ state: string }>(
-        `SELECT state FROM pull_request_warnings
+    const { rows } = await db.query<{ state: string; updating: boolean }>(
+        `SELECT state, updating FROM pull_request_warnings
          WHERE repository_github_id = $1 AND pull_request_number = $2 AND marker = $3`, claimKey(scan),
     );
     const state = rows[0]?.state;
 
-    // Nothing found is never announced. Only a gap in coverage is worth adding to an existing advisory.
-    if (!result.findings.length && result.complete) {
+    // A clean scan stays silent unless it must correct a write that raced a push or retarget.
+    if (!result.findings.length && result.complete && !rows[0]?.updating) {
         return { action: "none", outcome: "skipped", detail: "no potential credentials found" };
     }
     if (state === "failed") return { action: "none", outcome: "failed", detail: "GitHub previously rejected the secret advisory" };

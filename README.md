@@ -87,12 +87,12 @@ Off by default. With `SECRET_SCANNING_ENABLED=true` and a configured GitHub App,
 - It matches known credential formats only and never tests whether one works.
 - Source and matched values stay in memory. PostgreSQL keeps identifiers, status and counts in `secret_scans`, and Redis jobs carry identifiers only.
 - Grant the App Contents read access for commit comparisons. Spoon compares the exact base and head commits. GitHub returns at most 300 files in a comparison, and Spoon examines up to 5 MiB of patches. The response can exceed that budget. Larger PRs report incomplete coverage. Added lines longer than 512 Ki UTF-16 code units are skipped and count as incomplete coverage. The comment says when files were skipped, and shows at most 20 findings.
-- A clean scan posts nothing. It also leaves an existing comment unchanged, because resolving advisories is not built yet. A deleted comment is not posted again.
+- A clean scan posts nothing. It leaves an existing comment unchanged unless a write raced a push or retarget, or the worker lost confirmation of an edit. In those cases Spoon corrects the comment without declaring earlier findings resolved. A deleted comment is not posted again.
 - The worker first checks the base commit reported by the webhook. If GitHub never confirms that base, the row ends `superseded` with `pull request base changed` instead of crediting the delivery with an older comparison. If GitHub confirms the base and then reports a retarget during the scan, the worker updates `requested_base_sha` and retries against the new base unless a newer request took over. The completed row may therefore cover a different base than the webhook reported.
-- Rate limits on scan reads, including advisory lookups, delay only that scan. Rate limits on comment writes pause all advisories on the installation.
+- Rate limits on scan reads and secret advisory writes delay only that scan. Scans still respect installation cooldowns set by other advisories.
 - Set the switch to `false` and restart the worker to stop. Existing comments stay, and unfinished scans wait in PostgreSQL.
 
-In `secret_scans`, `blocked` means access must change first (private repository, missing grant, suspended App), `failed` means five attempts ran out, and `superseded` means the PR closed or the head or base changed. After fixing the cause, push again or reopen the PR to request a new scan. If GitHub rejected the comment itself, first release it with `recover_pr_warning` (below) and the marker `<!-- spoon:potential-secrets -->`. If a delivery's `secret-scan` outcome stays `unresolved`, the worker stopped or lost contact while posting, and Spoon will not risk a duplicate. Follow the `confirmed-unsent` steps below with the same marker.
+In `secret_scans`, `blocked` means access must change first (private repository, missing grant, suspended App), `failed` means the retry budget ran out (five attempts plus one repair attempt for an outstanding posted advisory), and `superseded` means the PR closed or the head or base changed. After fixing the cause, push again or reopen the PR to request a new scan. If GitHub rejected the comment itself, first release it with `recover_pr_warning` (below) and the marker `<!-- spoon:potential-secrets -->`. If a delivery's `secret-scan` outcome stays `unresolved`, the worker stopped or lost contact while posting, and Spoon will not risk a duplicate. Follow the `confirmed-unsent` steps below with the same marker.
 
 ## Local verification
 
@@ -168,7 +168,8 @@ Legacy workers on `github-webhooks` require raw branch names and cannot safely
 process these jobs.
 
 1. For an upgrade, stop the old receiver and drain `github-webhooks` with workers
-   compatible with its payloads. If filtered jobs already entered that queue,
+   compatible with its payloads. Wait for waiting, active and delayed legacy jobs
+   to finish. If filtered jobs already entered that queue,
    use the filtered-payload release that still listens there. Stop those workers,
    run migrations, then start the v2 workers and receiver.
 2. For rollback, stop the v2 receiver first. Keep compatible workers running

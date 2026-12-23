@@ -90,7 +90,7 @@ export async function syncRepository(
             WHERE repository_github_id = $1`, [repoInfo.id, start.started_at]);
 
         // repo upsert lives in store.ts now, sice webhook handlers need the exact same logic
-        const repositoryId = await upsertRepository(client, { ...repoInfo, forksCountObservedAt: start.started_at });
+        const repositoryId = await upsertRepository(client, { ...repoInfo, slugObservedAt: start.started_at, forksCountObservedAt: start.started_at });
 
         // only a full sync marks the repo as freshly synced, webhook events only know aboout 1 fork or 1 PR
         await client.query(

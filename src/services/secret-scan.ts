@@ -1,10 +1,11 @@
 import type pg from "pg";
 import type { LivePullRequest } from "../types/github.js";
 import type { SecretScanJob } from "../types/secret-scan.js";
-import { CommentRateLimitError, CommentRejectedError, installationDeadline, recordDeadline } from "./pr-checks.js";
+import { CommentRateLimitError, CommentRejectedError, installationDeadline } from "./pr-checks.js";
 import type { ScanClient } from "./scan-client.js";
 import { applyAdvisory, planAdvisory, UnconfirmedPostError, type AdvisoryResult } from "./secret-advisory-delivery.js";
-import { closeScan, completeScan, loadPendingScan, lockPullRequest, moveRequestedBase, requestScan, startAttempt, type PendingScan } from "./secret-scan-store.js";
+import { closeScan, completeScan, loadPendingScan, lockPullRequest, moveRequestedBase, needsRepair, requestScan, trackEdit, startAttempt, type PendingScan } from "./secret-scan-store.js";
+import { SECRET_ADVISORY_MARKER } from "./secret-advisory.js";
 import { scanPullRequest } from "./secret-scanner.js";
 import { recordDeliveryWarning, withTransaction, type Queryable } from "./store.js";
 
@@ -52,18 +53,6 @@ export async function runSecretScan({ db, apiFor, enabled }: SecretScanDependenc
     const attempt = await startAttempt(db, scan);
     if (!attempt) return { retry: false }; // completed or replaced before this worker started
     const retry = { retry: true, attempt } as const;
-    // Only comment writes share the installation's cooldown with the existing advisories.
-    // A limit on a scan read delays this scan alone.
-    let commentLimited = false;
-    const viaComments = async <T>(call: () => Promise<T>): Promise<T> => {
-        try {
-            return await call();
-        } catch (error) {
-            commentLimited = error instanceof CommentRateLimitError;
-            throw error;
-        }
-    };
-
     // Report under this advisory's own name on the webhook delivery that asked for the scan.
     const report = async (outcome: string, detail: string, target: Queryable = db) => {
         if (scan.deliveryId) await recordDeliveryWarning(target, scan.deliveryId, "secret-scan", outcome, detail);
@@ -77,7 +66,7 @@ export async function runSecretScan({ db, apiFor, enabled }: SecretScanDependenc
             return { retry: false, terminal: status !== "superseded" };
         });
     };
-    if (attempt > MAX_ATTEMPTS) return close("failed", "retry budget exhausted");
+    if (attempt > MAX_ATTEMPTS && (attempt > MAX_ATTEMPTS + 1 || !await needsRepair(db, scan))) return close("failed", "retry budget exhausted");
 
     const stop = async (state: Exclude<Eligibility, { kind: "eligible" }>): Promise<ScanOutcome> => {
         if (state.kind === "disabled") return { retry: false };
@@ -117,6 +106,7 @@ export async function runSecretScan({ db, apiFor, enabled }: SecretScanDependenc
         // Without a listener, a connection lost during a GitHub call would crash the whole worker.
         const onLost = () => console.error("[worker] secret scan lost its database connection");
         client.on("error", onLost);
+        let editId: string | undefined;
         try {
             // Hold the PR lock across the GitHub calls. Claims use "db" so a rollback cannot erase them.
             await client.query("BEGIN");
@@ -141,9 +131,12 @@ export async function runSecretScan({ db, apiFor, enabled }: SecretScanDependenc
                 // A retarget can change the diff without changing the contributor's commit.
                 if (after.live.baseSha !== before.live.baseSha) retargeted(after.live.baseSha);
                 // Probe the same transaction after network waits. A lost connection released its lock.
-                const verifyLock = async () => { await client.query("SELECT 1"); };
+                const verifyLock = async () => { await client.query("SELECT 1 /* secret advisory lock */"); };
                 await verifyLock();
-                advisory = await viaComments(() => applyAdvisory(db, api, scan, plan, verifyLock));
+                // The PR lock permits the foreign-key check on this independent connection.
+                if (plan.action === "update") editId = await trackEdit(db, scan);
+                advisory = await applyAdvisory(db, api, scan, plan, verifyLock);
+                if (editId) await client.query("DELETE FROM secret_advisory_edits WHERE id = $1", [editId]);
                 if (advisory.outcome !== "failed") {
                     const owner = await completeScan(client, scan, result, advisory.detail, before.live.baseSha);
                     if (owner) await recordDeliveryWarning(client, owner, "secret-scan", advisory.outcome, advisory.detail);
@@ -155,14 +148,26 @@ export async function runSecretScan({ db, apiFor, enabled }: SecretScanDependenc
                     // Roll back completion and reconcile the durable comment claim on retry.
                     else if (live.open && live.baseSha !== before.live.baseSha) retargeted(live.baseSha);
                 }
-                if (movedTo) await requestScan(client, { ...job, headSha: movedTo.headSha }, scan.installationId, undefined, movedTo.baseSha);
+                if (movedTo) {
+                    // The old result completed, but even a clean follow-up must correct its comment.
+                    await client.query(`UPDATE pull_request_warnings SET updating = TRUE
+                        WHERE repository_github_id = $1 AND pull_request_number = $2 AND marker = $3`,
+                        [scan.repositoryId, scan.number, SECRET_ADVISORY_MARKER]);
+                    await requestScan(client, { ...job, headSha: movedTo.headSha }, scan.installationId, undefined, movedTo.baseSha);
+                }
             }
             await client.query("COMMIT");
             if (after.kind !== "eligible") return await stop(after);
             if (advisory?.outcome === "failed") return await close("blocked", advisory.detail);
             return movedTo ? { retry: false, followUp: true } : { retry: false };
         } catch (error) {
-            await client.query("ROLLBACK").catch(onLost);
+            // With an intact lock the pending row owns the retry. After lock loss,
+            // another worker may have finished already, so wake durable recovery.
+            const rolledBack = await client.query("ROLLBACK").catch(onLost);
+            if (editId) {
+                if (rolledBack) await db.query("DELETE FROM secret_advisory_edits WHERE id = $1", [editId]);
+                else await db.query("UPDATE secret_advisory_edits SET recover_at = now() WHERE id = $1", [editId]);
+            }
             throw error;
         } finally {
             client.off("error", onLost);
@@ -172,14 +177,14 @@ export async function runSecretScan({ db, apiFor, enabled }: SecretScanDependenc
         // Access problems need a person, so stop. Everything else is retried within the budget.
         if (error instanceof CommentRejectedError) return close("blocked", error.message);
         // A newer event may have set another requirement meanwhile. That one wins.
-        if (retargetedTo) await moveRequestedBase(db, scan, retargetedTo);
+        if (retargetedTo && attempt <= MAX_ATTEMPTS) await moveRequestedBase(db, scan, retargetedTo);
         const retryAt = error instanceof CommentRateLimitError ? error.retryAt : undefined;
-        if (retryAt && commentLimited) await recordDeadline(db, scan.installationId, retryAt);
+        // Scan limits delay only this job, including limits on POST and PATCH.
         // Library diagnostics, including custom class names, may contain response data.
         console.error(`[worker] secret scan attempt ${attempt} failed`);
         const unconfirmed = error instanceof UnconfirmedPostError;
         const detail = unconfirmed ? "advisory post unconfirmed" : retryAt ? "GitHub rate limited the scan" : "GitHub or storage is unavailable";
-        if (attempt >= MAX_ATTEMPTS) return close("failed", `${detail} (retry budget exhausted)`, unconfirmed ? "unresolved" : "failed");
+        if (attempt > MAX_ATTEMPTS || (attempt === MAX_ATTEMPTS && !await needsRepair(db, scan))) return close("failed", `${detail} (retry budget exhausted)`, unconfirmed ? "unresolved" : "failed");
         await report(unconfirmed ? "unresolved" : "deferred", detail);
         return { ...retry, retryAt };
     }
