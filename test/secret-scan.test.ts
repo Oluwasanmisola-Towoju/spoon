@@ -980,7 +980,82 @@ describe.skipIf(!up)("signed webhook -> secret scan", () => {
       github.intercept = undefined;
       github.base = B;
       expect(await run()).toEqual({ retry: false });
+      expect(await scan(A)).toMatchObject({ status: "completed", base_sha: B, attempts: 1 });
+    });
+
+    it("gives a retarget that a worker observes on its last attempt a new budget", async () => {
+      await stack.scanWorker.pause();
+      await stack.deliver();
+      await pool.query("UPDATE secret_scans SET attempts = 4, confirmed_base_sha = requested_base_sha WHERE repository_github_id = $1", [REPO.id]);
+      github.base = B;
+      github.intercept = (request) => { if (request.includes("/compare/")) throw new Error("offline"); };
+      expect(await run()).toMatchObject({ retry: true, attempt: 1 });
+      expect(await scan(A)).toMatchObject({ status: "pending", requested_base_sha: B, attempts: 1 });
+      github.intercept = undefined;
+      expect(await run()).toEqual({ retry: false });
       expect(await scan(A)).toMatchObject({ status: "completed", base_sha: B, attempts: 2 });
+    });
+
+    it("reopens a scan that closed because GitHub showed the new base before the retarget event", async () => {
+      await stack.scanWorker.pause();
+      await stack.deliver();
+      github.base = B;
+      expect(await run()).toMatchObject({ retry: true });
+      expect(await run()).toMatchObject({ retry: false });
+      expect(await scan(A)).toMatchObject({ status: "superseded", detail: "pull request base changed" });
+      await stack.deliver({ action: "edited", previousBase: "d".repeat(40), updatedAt: "2026-04-02T00:00:00Z" });
+      expect(await scan(A)).toMatchObject({ status: "pending", requested_base_sha: B, attempts: 0 });
+      expect(await run()).toEqual({ retry: false });
+      expect(await scan(A)).toMatchObject({ status: "completed", base_sha: B });
+    });
+
+    it("reopens such a scan when its head also has a result from an earlier request", async () => {
+      await stack.deliver();
+      await settled(A, "completed");
+      await push(B, ["src/b.ts", TOKEN]);
+      await settled(B, "completed");
+      await stack.scanWorker.pause();
+      github.head = A; // a force push back to the first head
+      await stack.deliver({ action: "synchronize", headSha: A, updatedAt: "2026-04-02T00:00:00Z" });
+      github.base = C;
+      await run();
+      expect(await run()).toMatchObject({ retry: false });
+      expect(await scan(A)).toMatchObject({ status: "superseded", detail: "pull request base changed" });
+      await stack.deliver({ action: "edited", baseSha: C, previousBase: "d".repeat(40), updatedAt: "2026-04-03T00:00:00Z" });
+      expect(await scan(A)).toMatchObject({ status: "pending", requested_base_sha: C, attempts: 0 });
+      expect(await run()).toEqual({ retry: false });
+      expect(await scan(A)).toMatchObject({ status: "completed", base_sha: C });
+    });
+
+    it("does not request an intermediate head after a newer push replaced the scan", async () => {
+      await stack.scanWorker.pause();
+      await stack.deliver();
+      await pool.query("UPDATE secret_scans SET attempts = 1 WHERE repository_github_id = $1", [REPO.id]);
+      github.head = C; // GitHub's reads still trail the push to B
+      github.intercept = async (request) => {
+        if (!/\/pulls\/\d+$/.test(request)) return;
+        github.intercept = undefined;
+        await stack.deliver({ action: "synchronize", headSha: B, updatedAt: "2026-04-02T00:00:00Z" });
+      };
+      await run();
+      expect(await scan(C)).toBeUndefined();
+      expect((await scan(A)).status).toBe("superseded");
+      expect((await scan(B)).status).toBe("pending");
+    });
+
+    it("corrects an edit that GitHub applies after its answer was lost and a retry succeeded", async () => {
+      await stack.deliver();
+      await settled(A, "completed");
+      const stale = github.comments[0].body;
+      github.intercept = (request) => { if (request.startsWith("PATCH") && github.count("PATCH") === 1) throw new Error("timed out"); };
+      await push(B, ["src/b.ts", TOKEN]);
+      await settled(B, "completed");
+      github.comments[0].body = stale; // the lost edit lands last
+      expect((await pool.query("UPDATE secret_advisory_edits SET recover_at = now() WHERE repository_github_id = $1", [REPO.id])).rowCount).toBe(1);
+      await stack.dispatcher.recover();
+      await vi.waitFor(() => expect(github.comments[0].body).toContain("src/b.ts"), 5000);
+      await settled(B, "completed");
+      expect((await pool.query("SELECT 1 FROM secret_advisory_edits WHERE repository_github_id = $1", [REPO.id])).rowCount).toBe(0);
     });
 
     it("moves a pending scan to the new base when the retarget event arrives first", async () => {

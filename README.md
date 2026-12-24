@@ -88,7 +88,7 @@ Off by default. With `SECRET_SCANNING_ENABLED=true` and a configured GitHub App,
 - Source and matched values stay in memory. PostgreSQL keeps identifiers, status and counts in `secret_scans`, and Redis jobs carry identifiers only.
 - Grant the App Contents read access for commit comparisons. Spoon compares the exact base and head commits. GitHub returns at most 300 files in a comparison, and Spoon examines up to 5 MiB of patches. The response can exceed that budget. Larger PRs report incomplete coverage. Added lines longer than 512 Ki UTF-16 code units are skipped and count as incomplete coverage. The comment says when files were skipped, and shows at most 20 findings.
 - A clean scan posts nothing. It leaves an existing comment unchanged unless a write raced a push or retarget, or the worker lost confirmation of an edit. In those cases Spoon corrects the comment without declaring earlier findings resolved. A deleted comment is not posted again.
-- The worker first checks the base commit reported by the webhook. If GitHub never confirms that base, the row ends `superseded` with `pull request base changed` instead of crediting the delivery with an older comparison. If GitHub confirms the base and then reports a retarget during the scan, the worker updates `requested_base_sha` and scans the new base unless a newer request took over. A retarget event moves a scan that is still pending to the new base. It does not start a scan by itself. The completed row may therefore cover a different base than the webhook reported.
+- The worker first checks the base commit reported by the webhook. If GitHub never confirms that base, the row ends `superseded` with `pull request base changed` instead of crediting the delivery with an older comparison. If GitHub confirms the base and then reports a retarget during the scan, the worker updates `requested_base_sha` and scans the new base unless a newer request took over. A retarget event moves a pending scan to the new base, as well as one that closed only because GitHub showed the new base first. It does not rescan a finished comparison. The completed row may therefore cover a different base than the webhook reported.
 - While a scan publishes, webhooks that open, push to or retarget the same PR step aside and are retried a second later, so their stats arrive after the scan. Other deliveries continue.
 - Rate limits on scan reads and secret advisory writes delay only that scan. Scans still respect installation cooldowns set by other advisories.
 - Set the switch to `false` and restart the worker to stop. Existing comments stay, and unfinished scans wait in PostgreSQL.
@@ -180,7 +180,8 @@ process these jobs.
    queue or rely on redelivery of acknowledged IDs.
 3. An older release does not record when it saw a repository's address. After
    upgrading again, run `pnpm sync OWNER/REPO` for any repository renamed in the
-   meantime, so a delayed delivery cannot restore its previous address.
+   meantime. Let the queue drain first. A delivery that GitHub sends after the sync
+   counts as newer, so if it carries an old address, run the sync again.
 4. Start the matching legacy workers and receiver together. Redeliver any
    private-repository deliveries acknowledged by a legacy worker during
    cutover to the upgraded receiver so it can repair widget visibility.

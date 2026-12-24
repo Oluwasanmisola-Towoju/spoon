@@ -64,17 +64,22 @@ export async function requestScanForEvent(client: pg.PoolClient, payload: unknow
         WHERE repository_github_id = $1 AND pull_request_number = $2 AND status = 'failed'
           AND (head_sha <> $3 OR requested_base_sha IS DISTINCT FROM $4)`, [...keyOf(scan), pr.base.sha ?? null]);
     // Edits never enqueue work. A retarget only affects the exact old comparison, so a delayed
-    // edit cannot touch a different base. It invalidates a result, and moves a scan still pending.
+    // edit cannot touch a different base. It invalidates a result, and moves a scan that has none yet.
     if (event.data.action === "edited") {
         const previous = event.data.changes?.base.sha.from;
         if (previous && previous !== pr.base.sha) {
+            // GitHub's reads can show the new base before this event, which closes the scan unscanned.
+            // Reopen it then, but never one that holds a result. This runs first to tell them apart.
+            if (fresher) await client.query(`UPDATE secret_scans SET requested_base_sha = $5, confirmed_base_sha = NULL, requests = requests + 1,
+                  attempts = 0, repair_attempt = NULL, status = 'pending', detail = NULL, finished_at = NULL,
+                  attempt_owner = CASE WHEN status = 'pending' THEN attempt_owner END,
+                  attempt_expires_at = CASE WHEN status = 'pending' THEN attempt_expires_at END
+                WHERE repository_github_id = $1 AND pull_request_number = $2 AND head_sha = $3 AND requested_base_sha = $4
+                  AND (status = 'pending' OR (status = 'superseded' AND detail = 'pull request base changed'
+                    AND base_sha IS DISTINCT FROM requested_base_sha))`, [...keyOf(scan), previous, pr.base.sha ?? null]);
             await client.query(`UPDATE secret_scans SET status = 'superseded', detail = 'pull request base changed'
                 WHERE repository_github_id = $1 AND pull_request_number = $2 AND head_sha = $3
                   AND base_sha = $4 AND status = 'completed'`, [...keyOf(scan), previous]);
-            if (fresher) await client.query(`UPDATE secret_scans SET requested_base_sha = $5, confirmed_base_sha = NULL, requests = requests + 1,
-                  attempts = 0, repair_attempt = NULL
-                WHERE repository_github_id = $1 AND pull_request_number = $2 AND head_sha = $3
-                  AND requested_base_sha = $4 AND status = 'pending'`, [...keyOf(scan), previous, pr.base.sha ?? null]);
         }
         return;
     }
@@ -101,7 +106,7 @@ export async function requestScan(db: Queryable, scan: SecretScanJob, installati
            attempt_expires_at = CASE WHEN secret_scans.status = 'pending' THEN secret_scans.attempt_expires_at END,
            requests = secret_scans.requests + 1, installation_id = EXCLUDED.installation_id,
            delivery_id = COALESCE(EXCLUDED.delivery_id, secret_scans.delivery_id), requested_base_sha = EXCLUDED.requested_base_sha,
-           confirmed_base_sha = NULL,
+           confirmed_base_sha = NULL, base_sha = NULL, -- a new request has no result yet
            detail = NULL, requested_at = now(), finished_at = NULL
          WHERE secret_scans.status IN ('blocked', 'failed')
             OR (secret_scans.status = 'superseded' AND (EXCLUDED.delivery_id IS NOT NULL
@@ -173,13 +178,15 @@ export async function confirmBase(db: Queryable, scan: PendingScan): Promise<voi
 
 // Record a retarget that GitHub reported after confirming the requested base. Runs outside the
 // worker's transaction, so the rollback that follows cannot erase it. A worker that lost its claim
-// must not redirect the one that replaced it.
-export async function moveRequestedBase(db: Queryable, scan: PendingScan, baseSha: string): Promise<boolean> {
-    const moved = await db.query(`UPDATE secret_scans SET requested_base_sha = $5, confirmed_base_sha = $5
+// must not redirect the one that replaced it. With newBudget, the current start becomes the
+// first one for the new base.
+export async function moveRequestedBase(db: Queryable, scan: PendingScan, baseSha: string, newBudget = false): Promise<boolean> {
+    const moved = await db.query(`UPDATE secret_scans SET requested_base_sha = $5, confirmed_base_sha = $5,
+          attempts = CASE WHEN $8::boolean THEN 1 ELSE attempts END, repair_attempt = CASE WHEN $8::boolean THEN NULL ELSE repair_attempt END
         WHERE repository_github_id = $1 AND pull_request_number = $2 AND head_sha = $3
           AND status = 'pending' AND requested_base_sha IS NOT DISTINCT FROM $4 AND requests = $6
           AND attempt_owner IS NOT DISTINCT FROM $7`,
-        [...keyOf(scan), scan.requestedBaseSha, baseSha, scan.requests, scan.owner]);
+        [...keyOf(scan), scan.requestedBaseSha, baseSha, scan.requests, scan.owner, newBudget]);
     return moved.rowCount === 1;
 }
 

@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import type pg from "pg";
 import type { LivePullRequest } from "../types/github.js";
 import type { SecretScanJob } from "../types/secret-scan.js";
-import { CommentRateLimitError, CommentRejectedError, installationDeadline } from "./pr-checks.js";
+import { CommentRateLimitError, CommentRejectedError, CommentUnsentError, installationDeadline } from "./pr-checks.js";
 import type { ScanClient } from "./scan-client.js";
 import { applyAdvisory, planAdvisory, UnconfirmedPostError, type AdvisoryResult } from "./secret-advisory-delivery.js";
 import { closeScan, completeScan, confirmBase, loadPendingScan, lockPullRequest, MAX_REPAIR_STARTS, moveRequestedBase, needsRepair, releaseAttempt, requestScan, resumeFailed, trackEdit, startAttempt, type PendingScan } from "./secret-scan-store.js";
@@ -74,12 +74,14 @@ async function runAttempt({ db, apiFor, enabled }: SecretScanDependencies, job: 
     };
 
     // Finish a scan that cannot produce a result, unless a newer event asked for it again.
-    const close = async (status: "superseded" | "blocked" | "failed", detail: string, outcome = status === "superseded" ? "skipped" : "failed"): Promise<ScanOutcome> => {
+    const close = async (status: "superseded" | "blocked" | "failed", detail: string, outcome = status === "superseded" ? "skipped" : "failed", live?: LivePullRequest): Promise<ScanOutcome> => {
         return withTransaction(db, async (client) => {
             // A worker already waiting to publish goes first, even if its claim expired in that queue.
             await lockPullRequest(client, scan);
             if (!await closeScan(client, scan, status, detail)) return retry;
             await report(outcome, detail, client);
+            // Only the current owner may ask for the live head. A newer push may already have replaced this scan.
+            if (live) await requestScan(client, { ...job, headSha: live.headSha }, scan.installationId, undefined, live.baseSha);
             return { retry: false, terminal: status !== "superseded" };
         });
     };
@@ -91,13 +93,8 @@ async function runAttempt({ db, apiFor, enabled }: SecretScanDependencies, job: 
         if (state.kind === "blocked") return close("blocked", state.detail);
         // GitHub's API can briefly trail its webhooks, so look twice before dropping a head.
         if (attempt < 2) return retry;
-        // Hold the PR lock, so a scan of the live head that is completing right now is seen as done.
-        const live = state.live;
-        if (live) await withTransaction(db, async (client) => {
-            await lockPullRequest(client, scan);
-            await requestScan(client, { ...job, headSha: live.headSha }, scan.installationId, undefined, live.baseSha);
-        });
-        const outcome = await close("superseded", state.detail);
+        // Closing holds the PR lock, so a scan of the live head that is completing right now is seen as done.
+        const outcome = await close("superseded", state.detail, "skipped", state.live);
         return outcome.retry ? outcome : { retry: false, followUp: state.live !== undefined };
     };
 
@@ -109,9 +106,10 @@ async function runAttempt({ db, apiFor, enabled }: SecretScanDependencies, job: 
         // GitHub's reads can trail the event that asked for this comparison. Never complete an older one.
         if (scan.requestedBaseSha && before.live.baseSha !== scan.requestedBaseSha) {
             // Once a worker saw the requested base live, another one is a retarget that it could not record.
-            const follow = scan.confirmedBaseSha === scan.requestedBaseSha && await moveRequestedBase(db, scan, before.live.baseSha);
+            const follow = scan.confirmedBaseSha === scan.requestedBaseSha && await moveRequestedBase(db, scan, before.live.baseSha, true);
             if (!follow) return await stop({ kind: "outdated", detail: "pull request base changed" });
             scan = { ...scan, requestedBaseSha: before.live.baseSha };
+            attempt = 1; // the new base gets its own retry budget
         } else if (scan.requestedBaseSha && !scan.confirmedBaseSha) await confirmBase(db, scan);
         // Once GitHub has confirmed the requested base, a different one is a later retarget.
         // Follow it on retry, once the rollback has released this transaction's row locks.
@@ -128,6 +126,7 @@ async function runAttempt({ db, apiFor, enabled }: SecretScanDependencies, job: 
         const onLost = () => console.error("[worker] secret scan lost its database connection");
         client.on("error", onLost);
         let editId: string | undefined;
+        let editUnknown = false; // GitHub may still apply an edit whose answer never arrived
         try {
             // Hold the PR lock across the GitHub calls. Claims use "db" so a rollback cannot erase them.
             await client.query("BEGIN");
@@ -162,7 +161,10 @@ async function runAttempt({ db, apiFor, enabled }: SecretScanDependencies, job: 
                 await verifyLock();
                 // The PR lock permits the foreign-key check on this independent connection.
                 if (plan.action === "update") editId = await trackEdit(db, scan);
-                advisory = await applyAdvisory(db, api, scan, plan, verifyLock);
+                advisory = await applyAdvisory(db, api, scan, plan, verifyLock).catch((error: unknown) => {
+                    editUnknown = !(error instanceof CommentRateLimitError || error instanceof CommentRejectedError || error instanceof CommentUnsentError);
+                    throw error;
+                });
                 if (editId) await client.query("DELETE FROM secret_advisory_edits WHERE id = $1", [editId]);
                 if (advisory.outcome !== "failed") {
                     const owner = await completeScan(client, scan, result, advisory.detail, before.live.baseSha);
@@ -192,7 +194,9 @@ async function runAttempt({ db, apiFor, enabled }: SecretScanDependencies, job: 
             // another worker may have finished already, so wake durable recovery.
             const rolledBack = await client.query("ROLLBACK").catch(onLost);
             if (editId) {
-                if (rolledBack) await db.query("DELETE FROM secret_advisory_edits WHERE id = $1", [editId]);
+                // Check the comment again once a late edit must have landed, even if a retry succeeds first.
+                if (editUnknown) await db.query("UPDATE secret_advisory_edits SET recover_at = now() + interval '30 seconds' WHERE id = $1", [editId]);
+                else if (rolledBack) await db.query("DELETE FROM secret_advisory_edits WHERE id = $1", [editId]);
                 else await db.query("UPDATE secret_advisory_edits SET recover_at = now() WHERE id = $1", [editId]);
             }
             throw error;
@@ -215,6 +219,6 @@ async function runAttempt({ db, apiFor, enabled }: SecretScanDependencies, job: 
         if ((attempt > MAX_ATTEMPTS && !retargetedTo) || (attempt === MAX_ATTEMPTS && !await needsRepair(db, scan))) return close("failed", `${detail} (retry budget exhausted)`, unconfirmed ? "unresolved" : "failed");
         // Leave the recorded outcome alone when another worker has already closed the scan.
         if (await loadPendingScan(db, job)) await report(unconfirmed ? "unresolved" : "deferred", detail);
-        return { ...retry, retryAt };
+        return { ...retry, attempt, retryAt };
     }
 }
