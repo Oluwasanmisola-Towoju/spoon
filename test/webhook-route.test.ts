@@ -4,7 +4,7 @@ import { buildApp } from "../src/app.js";
 import { env } from "../src/config/env.js";
 import { migrate } from "../src/db/migrate.js";
 import type { WebhookJob } from "../src/types/webhook.js";
-import { forkEvent, sign } from "./fixtures/webhook.js";
+import { forkEvent, pullRequestEvent, sign } from "./fixtures/webhook.js";
 
 const SECRET = "test-webhook-secret-123456";
 const pool = new pg.Pool({ connectionString: env.DATABASE_URL });
@@ -54,11 +54,34 @@ describe("POST /webhooks/github", () => {
       await pool.query("INSERT INTO webhook_deliveries (delivery_id, event, processed_at, outcome) VALUES ($1, 'repository', now(), 'ignored')", [id]);
       const res = await app.inject(request({ id, event: "repository", body: { repository: { id: repo, private: true } } }));
       expect(res.statusCode).toBeLessThan(300);
+      // A second redelivery must preserve the repaired outcome without processing stats again.
+      await app.inject(request({ id, event: "repository", body: { repository: { id: repo, private: true } } }));
+      const repaired = await pool.query("SELECT outcome FROM webhook_deliveries WHERE delivery_id = $1", [id]);
+      expect(repaired.rows[0].outcome).toBe("disabled private widget");
       expect((await app.inject("/widget/legacy/privacy.svg")).statusCode).toBe(404);
     } finally {
       await app.close();
       await pool.query("DELETE FROM repositories WHERE github_id = $1", [repo]);
       await pool.query("DELETE FROM repository_widget_visibility WHERE repository_github_id = $1", [repo]);
+    }
+  });
+
+  it("keeps PR source and sensitive titles out of the webhook queue", async () => {
+    const { queued, appPromise } = setup();
+    const app = await appPromise;
+    try {
+      const title = "gh" + "p_" + "a".repeat(36);
+      const event = pullRequestEvent({ title, headRef: title, defaultBranch: title });
+      const body = { ...event, pull_request: { ...event.pull_request, body: "private excerpt" } };
+      await app.inject(request({ id: "route-test-source", event: "pull_request", body }));
+      expect(queued[0].payload).toMatchObject({ pull_request: { id: event.pull_request.id, title: "[redacted]" } });
+      expect(JSON.stringify(queued).includes(title)).toBe(false);
+      expect(JSON.stringify(queued)).not.toContain("private excerpt");
+      const ordinary = pullRequestEvent({ headRef: "private-topic", defaultBranch: "private-default" });
+      await app.inject(request({ id: "route-test-refs", event: "pull_request", body: ordinary }));
+      expect(JSON.stringify(queued[1])).not.toContain("private-");
+    } finally {
+      await app.close();
     }
   });
 
@@ -156,6 +179,52 @@ describe("POST /webhooks/github", () => {
     expect((await app.inject(request({ id: "route-test-7" }))).statusCode).toBe(202);
     expect(queued).toHaveLength(1);
     await app.close();
+  });
+
+  // Read the receipt counters an operator would see for one delivery.
+  const receipts = async (id: string) => (await pool.query(
+    "SELECT accepted_receipts, duplicate_receipts FROM webhook_deliveries WHERE delivery_id = $1", [id])).rows[0];
+
+  it("counts every accepted receipt, including simultaneous ones", async () => {
+    // Hold the queue until all three requests have passed the duplicate check.
+    let waiting = 0;
+    let release!: () => void;
+    const allWaiting = new Promise<void>((resolve) => { release = resolve; });
+    const { appPromise } = setup({ enqueue: async () => { if (++waiting === 3) release(); await allWaiting; } });
+    const app = await appPromise;
+    const responses = await Promise.all([1, 2, 3].map(() => app.inject(request({ id: "route-test-count" }))));
+    expect(responses.map((r) => r.statusCode)).toEqual([202, 202, 202]);
+    expect(await receipts("route-test-count")).toEqual({ accepted_receipts: 3, duplicate_receipts: 2 });
+    expect((await app.inject(request({ id: "route-test-count" }))).json()).toEqual({ status: "duplicate" });
+    expect(await receipts("route-test-count")).toEqual({ accepted_receipts: 4, duplicate_receipts: 3 });
+    await app.close();
+  });
+
+  it("does not count a receipt that Redis never acknowledged", async () => {
+    let redisUp = false;
+    const { appPromise } = setup({ enqueue: async () => { if (!redisUp) throw new Error("redis is down"); } });
+    const app = await appPromise;
+    expect((await app.inject(request({ id: "route-test-unacked" }))).statusCode).toBe(500);
+    expect(await receipts("route-test-unacked")).toEqual({ accepted_receipts: 0, duplicate_receipts: 0 });
+    redisUp = true;
+    expect((await app.inject(request({ id: "route-test-unacked" }))).statusCode).toBe(202);
+    expect((await app.inject(request({ id: "route-test-unacked" }))).statusCode).toBe(200);
+    expect(await receipts("route-test-unacked")).toEqual({ accepted_receipts: 2, duplicate_receipts: 1 });
+    await app.close();
+  });
+
+  it("counts repeat private-repository receipts without queueing them", async () => {
+    const { appPromise, queued } = setup();
+    const app = await appPromise;
+    const body = { repository: { id: 7400203, private: true } };
+    try {
+      for (let i = 0; i < 3; i++) await app.inject(request({ id: "route-test-private", event: "repository", body }));
+      expect(await receipts("route-test-private")).toEqual({ accepted_receipts: 3, duplicate_receipts: 2 });
+      expect(queued).toHaveLength(0);
+    } finally {
+      await app.close();
+      await pool.query("DELETE FROM repository_widget_visibility WHERE repository_github_id = 7400203");
+    }
   });
 
   it("rejects bad JSON and missing headers with 400", async () => {

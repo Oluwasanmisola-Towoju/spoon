@@ -15,7 +15,7 @@ import { SwrCache } from "../src/services/cache.js";
 import { AvatarService } from "../src/services/avatars.js";
 import { createPrCommentApi } from "../src/services/github-app.js";
 import { RepoNotFoundError } from "../src/services/github.js";
-import { MAIN_BRANCH_MARKER, runPullRequestChecks, type PrCommentApi } from "../src/services/pr-checks.js";
+import { CommentRejectedError, CommentUnsentError, MAIN_BRANCH_MARKER, runPullRequestChecks, type PrCommentApi } from "../src/services/pr-checks.js";
 import { DEMO_REPO, forkEvent, pullRequestEvent, sign } from "./fixtures/webhook.js";
 import type { FastifyInstance } from "fastify";
 import type { WebhookJob } from "../src/types/webhook.js";
@@ -99,13 +99,39 @@ describe.skipIf(!up)("queue -> worker -> database", () => {
   afterAll(async () => {
     await close();
     await queue.close();
-    await pool.query("DELETE FROM pr_advisory_observations WHERE github_id BETWEEN 7300001 AND 7300036");
+    await pool.query("DELETE FROM pr_advisory_observations WHERE github_id BETWEEN 7300001 AND 7300099");
     await pool.query("DELETE FROM installation_comment_cooldowns WHERE installation_id = 99");
     await pool.query("DELETE FROM pull_request_warnings WHERE repository_github_id = $1", [DEMO_REPO.id]);
     await pool.query("DELETE FROM repositories WHERE github_id = ANY($1)", [[DEMO_REPO.id, visibilityRaceRepoId]]);
     await pool.query("DELETE FROM repository_widget_visibility WHERE repository_github_id = ANY($1)", [[DEMO_REPO.id, visibilityRaceRepoId]]);
     await pool.query("DELETE FROM webhook_deliveries WHERE delivery_id LIKE 'worker-test-%'");
     await pool.end();
+  });
+
+  it("keeps filtered PR jobs out of the legacy worker queue", async () => {
+    const producer = createWebhookQueue(env.REDIS_URL);
+    const app = await buildApp({ enqueueWebHook: producer.add, webhookSecret: secret });
+    const connection = createRedisConnection(env.REDIS_URL);
+    const legacy = new Queue("github-webhooks", { connection });
+    const current = new Queue("github-webhooks-v2", { connection });
+    try {
+      for (const deletedFork of [false, true]) {
+        const { id, response } = await deliver(app, "pull_request", appPullRequest({ deletedFork }));
+        const oldJob = await legacy.getJob(id);
+        const newJob = await current.getJob(id);
+        await oldJob?.remove();
+        await newJob?.remove();
+        expect(response.statusCode).toBe(202);
+        expect(Boolean(oldJob)).toBe(false);
+        expect(Boolean(newJob)).toBe(true);
+      }
+    } finally {
+      await app.close();
+      await producer.close();
+      await legacy.close();
+      await current.close();
+      connection.disconnect();
+    }
   });
 
   it("processes a queued fork event and records the outcome", async () => {
@@ -318,6 +344,9 @@ describe.skipIf(!up)("queue -> worker -> database", () => {
     };
     try {
       await check({ headRef: "topic" });
+      // Both names redact to the same string, but only an actual match is eligible.
+      const prefix = "gh" + "p_";
+      await check({ headRef: prefix + "a".repeat(36), defaultBranch: prefix + "b".repeat(36) });
       await check({ fromFork: false });
       await check({ action: "edited" });
       expect(requests).toEqual([]);
@@ -328,7 +357,7 @@ describe.skipIf(!up)("queue -> worker -> database", () => {
       await check({ headRef: "trunk", defaultBranch: "trunk", number: 13, prId: 7300013 });
       expect(posted).toHaveLength(1);
       expect(posted[0]).toContain(MAIN_BRANCH_MARKER);
-      expect(posted[0]).toContain("create a new branch from `trunk`");
+      expect(posted[0]).toContain("create a new branch from the default branch");
       const comments = "/repositories/7000001/issues/11/comments";
       expect(requests).toEqual([`GET ${comments}`, `POST ${comments}`, "GET /repositories/7000001/issues/13/comments"]);
     } finally {
@@ -374,6 +403,28 @@ describe.skipIf(!up)("queue -> worker -> database", () => {
       await otherPool.end();
       await app.close();
       commentApi = undefined;
+    }
+  });
+
+  it("turns three receipts of one delivery into one processed delivery, one comment and two duplicates", async () => {
+    const posted: string[] = [];
+    commentApi = () => ({
+      hasComment: async () => posted.length > 0,
+      async createComment(_repositoryId, _number, body) { posted.push(body); },
+    });
+    const app = await buildApp({ webhookSecret: secret, enqueueWebHook: queue.add });
+    try {
+      const pr = appPullRequest({ prId: 7300009, number: 9 });
+      const { id } = await deliver(app, "pull_request", pr);
+      const processed = await waitForWarning(id, "posted");
+      await Promise.all([deliver(app, "pull_request", pr, id), deliver(app, "pull_request", pr, id)]);
+      const row = await storedDelivery(id);
+      expect(row).toMatchObject({ duplicate_receipts: 2, warning_outcome: "posted", outcome: "stored pull request" });
+      expect(row.processed_at).toEqual(processed.processed_at);
+      expect(posted).toHaveLength(1);
+    } finally {
+      commentApi = undefined;
+      await app.close();
     }
   });
 
@@ -597,6 +648,55 @@ describe.skipIf(!up)("queue -> worker -> database", () => {
       expect(posted[1].body).toContain("<!-- spoon:pr-source-unavailable -->");
       expect(posted[1].body).toContain("Spoon cannot access the source repository");
       expect(posted[1].body).not.toMatch(/delet/i);
+    } finally {
+      commentApi = undefined;
+      await app.close();
+    }
+  });
+
+  // Every advisory type owns a row per delivery, so one outcome cannot overwrite another.
+  const typedWarnings = async (id: string) => (await pool.query(
+    "SELECT warning, outcome FROM webhook_delivery_warnings WHERE delivery_id = $1", [id])).rows;
+
+  it.each([
+    ["permanently failed", 37, new CommentRejectedError(403), "failed"],
+    ["deferred", 38, new CommentUnsentError(), "deferred"],
+    ["unconfirmed", 39, new Error("lost response"), "unresolved"],
+  ])("posts the source warning while the default-branch warning is %s", async (_name, number, failure, outcome) => {
+    const posted: string[] = [];
+    commentApi = () => ({
+      hasComment: async (_repositoryId, _number, marker) => posted.some((body) => body.includes(marker)),
+      async createComment(_repositoryId, _number, body) {
+        if (body.includes(MAIN_BRANCH_MARKER)) throw failure;
+        posted.push(body);
+      },
+    });
+    const app = await buildApp({ webhookSecret: secret, enqueueWebHook: queue.add });
+    try {
+      const pr = { prId: 7300000 + number, number };
+      const first = await deliver(app, "pull_request", appPullRequest(pr));
+      expect((await waitForWarning(first.id)).warning_outcome).toBe(outcome);
+      const second = await deliver(app, "pull_request", appPullRequest({ ...pr, action: "labeled", deletedFork: true }));
+      expect((await waitForWarning(second.id)).warning_outcome).toBe("posted");
+      expect(await typedWarnings(first.id)).toEqual([{ warning: "default-branch", outcome }]);
+      expect(await typedWarnings(second.id)).toEqual([{ warning: "source-unavailable", outcome: "posted" }]);
+      expect(posted).toHaveLength(1);
+    } finally {
+      commentApi = undefined;
+      await app.close();
+    }
+  });
+
+  it("types an unexpected checker failure and records nothing when no rule applied", async () => {
+    commentApi = () => { throw new Error("private exception diagnostic"); };
+    const app = await buildApp({ webhookSecret: secret, enqueueWebHook: queue.add });
+    try {
+      const failed = await deliver(app, "pull_request", appPullRequest({ prId: 7300040, number: 40 }));
+      await waitForWarning(failed.id);
+      expect(await typedWarnings(failed.id)).toEqual([{ warning: "default-branch", outcome: "deferred" }]);
+      const quiet = await deliver(app, "pull_request", appPullRequest({ prId: 7300041, number: 41, headRef: "topic" }));
+      expect((await waitForWarning(quiet.id)).warning_outcome).toBe("skipped");
+      expect(await typedWarnings(quiet.id)).toEqual([]);
     } finally {
       commentApi = undefined;
       await app.close();

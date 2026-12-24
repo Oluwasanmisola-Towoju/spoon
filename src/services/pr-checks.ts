@@ -21,8 +21,9 @@ const payloadSchema = z.object({
     merged: z.boolean().optional(),
     user: z.object({ login: z.string() }).nullable(),
     head: z.object({
-      ref: z.string(),
-      repo: z.object({ id: z.number(), default_branch: z.string() }).nullable(),
+      fromDefaultBranch: z.boolean().optional(),
+      ref: z.string().optional(),
+      repo: z.object({ id: z.number(), default_branch: z.string().optional() }).nullable(),
     }),
     base: z.object({
       repo: z.object({ id: z.number(), name: z.string(), owner: z.object({ login: z.string() }) }),
@@ -36,16 +37,28 @@ export interface PullRequestFacts {
   author: string | null;
   owner: string; // the repository being contributed *to*
   repo: string;
-  headRef: string; // the contributor's source branch
+  fromDefaultBranch: boolean;
   headRepoId: number | null;
-  headRepoDefaultBranch: string | null;
   baseRepoId: number;
 }
 
 // What Spoon needs from GitHub. A fake of this is all a test requires.
 export interface PrCommentApi {
   hasComment(repositoryId: number, number: number, marker: string): Promise<boolean>;
-  createComment(repositoryId: number, number: number, body: string): Promise<void>;
+  createComment(repositoryId: number, number: number, body: string): Promise<unknown>;
+}
+
+// A comment this App wrote. Comments by anyone else are never returned in this shape.
+export interface AdvisoryComment {
+  id: number;
+  body: string;
+}
+
+// An advisory that changes over time also needs its comment's ID and a way to edit it.
+export interface AdvisoryCommentApi {
+  findComment(repositoryId: number, number: number, marker: string): Promise<AdvisoryComment | null>;
+  createComment(repositoryId: number, number: number, body: string): Promise<number | undefined>;
+  updateComment(repositoryId: number, commentId: number, body: string): Promise<void>;
 }
 
 export interface WarningResult {
@@ -53,6 +66,14 @@ export interface WarningResult {
   detail: string;
   retry?: true;
   retryAt?: number;
+  warning?: string; // which advisory this describes, absent when no rule applied
+}
+
+// Names the advisory behind an unexpected failure without carrying the original message.
+export class WarningProcessingError extends Error {
+  constructor(readonly warning: string) {
+    super("Advisory processing failed");
+  }
 }
 
 // The GitHub adapter reports a definite rejection and when another request is allowed.
@@ -81,26 +102,21 @@ export function isFromDefaultBranch(facts: PullRequestFacts): boolean {
   return (
     facts.headRepoId !== null &&
     facts.headRepoId !== facts.baseRepoId && // really a fork, not a branch in the same repo
-    facts.headRepoDefaultBranch !== null &&
-    facts.headRef === facts.headRepoDefaultBranch
+    facts.fromDefaultBranch
   );
 }
 
 // The comment text. Friendly, with a concrete way out that keeps their work.
 export function mainBranchComment(facts: PullRequestFacts): string {
   const mention = facts.author ? ` @${facts.author}` : "";
-  // A branch can contain backticks. Use a delimiter longer than any run in its name.
-  const delimiter = "`".repeat(1 + Math.max(0, ...(facts.headRef.match(/`+/g) ?? []).map((run) => run.length)));
-  const padding = facts.headRef.startsWith("`") || facts.headRef.endsWith("`") ? " " : "";
-  const branch = `${delimiter}${padding}${facts.headRef}${padding}${delimiter}`;
   return `${MAIN_BRANCH_MARKER}
 Hi${mention}, thanks for the contribution! One small heads-up from Spoon.
 
-This pull request comes from your fork's ${branch} branch. That works, but it tends to cause trouble later: anything you push to ${branch} joins this pull request, and your fork gets harder to keep in sync with this repository.
+This pull request comes from your fork's default branch. That works, but it tends to cause trouble later: anything you push to it joins this pull request, and your fork gets harder to keep in sync with this repository.
 
 If you'd like to avoid that, you can move the work to its own branch:
 
-1. In your fork, create a new branch from ${branch} (for example \`my-change\`).
+1. In your fork, create a new branch from the default branch (for example \`my-change\`).
 2. Open a new pull request from that branch.
 3. Close this one.
 
@@ -125,9 +141,10 @@ export function extractFacts(payload: unknown) {
       author: pr.user?.login ?? null,
       owner: pr.base.repo.owner.login,
       repo: pr.base.repo.name,
-      headRef: pr.head.ref,
+      // Older queued jobs carry names. A pair of placeholders proves nothing.
+      fromDefaultBranch: pr.head.fromDefaultBranch ??
+        (!!pr.head.ref && pr.head.ref !== "[redacted]" && pr.head.ref === pr.head.repo?.default_branch),
       headRepoId: pr.head.repo?.id ?? null,
-      headRepoDefaultBranch: pr.head.repo?.default_branch ?? null,
       baseRepoId: pr.base.repo.id,
     },
   };
@@ -163,7 +180,12 @@ If you plan to update the pull request, check that the source repository and bra
     return { status: "skipped", detail: "nothing to flag" };
   }
 
-  return sendWarning(db, () => apiFor(installationId), facts, warning, prId, updatedAt, installationId, deliveryId);
+  try {
+    const result = await sendWarning(db, () => apiFor(installationId), facts, warning, prId, updatedAt, installationId, deliveryId);
+    return { ...result, warning: warning.name };
+  } catch {
+    throw new WarningProcessingError(warning.name);
+  }
 }
 
 // Check GitHub for pre-existing comments, then commit a database claim before any write.
@@ -333,14 +355,14 @@ function rateLimitedWarning(retryAt: number): WarningResult {
 }
 
 // Respect quota rejections observed by any worker on the same installation.
-async function installationDeadline(db: Queryable, installationId: number): Promise<number> {
+export async function installationDeadline(db: Queryable, installationId: number): Promise<number> {
   const { rows } = await db.query<{ retry_at: Date }>(
     "SELECT retry_at FROM installation_comment_cooldowns WHERE installation_id = $1 AND retry_at > now()", [installationId],
   );
   return rows[0]?.retry_at.getTime() ?? 0;
 }
 
-async function recordDeadline(db: Queryable, installationId: number, retryAt: number) {
+export async function recordDeadline(db: Queryable, installationId: number, retryAt: number) {
   await db.query(`INSERT INTO installation_comment_cooldowns VALUES ($1, $2)
     ON CONFLICT (installation_id) DO UPDATE SET retry_at = GREATEST(installation_comment_cooldowns.retry_at, EXCLUDED.retry_at)`,
     [installationId, new Date(retryAt)]);

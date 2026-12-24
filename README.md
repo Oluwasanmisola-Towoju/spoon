@@ -42,6 +42,7 @@ its active jobs before exiting.
 | `GITHUB_TOKEN` | Optional. Raises the API limit from 60 to 5,000 requests an hour for `pnpm sync` |
 | `GITHUB_WEBHOOK_SECRET` | Shared secret for verifying webhooks (at least 16 characters) |
 | `GITHUB_APP_ID`, `GITHUB_APP_PRIVATE_KEY_PATH` | GitHub App identity and path to its PEM file, required to post advisory comments |
+| `SECRET_SCANNING_ENABLED` | `false` by default. Set to exactly `true` to let the worker scan public PRs and post secret advisories |
 | `SMEE_URL` | Your smee.io channel, used to forward webhooks to localhost in development |
 
 ## Scripts
@@ -67,7 +68,7 @@ Run `pnpm sync OWNER/REPO` to backfill and enable the card for a public reposito
 ![Fork stats](https://your-host/widget/OWNER/REPO.svg)
 ```
 
-Add `?theme=light` for the light theme. Install the GitHub App on the tracked repository and subscribe to fork, pull request, and repository events for future activity and visibility changes. Run the sync again for existing repositories after upgrading from a version that did not verify visibility. The sync reports partial coverage when the fork or PR listing reaches its page cap.
+Add `?theme=light` for the light theme. Install the GitHub App on the tracked repository and subscribe to fork, pull request, and repository events for future activity and visibility changes. Run the sync again for existing repositories after upgrading from a version that did not verify visibility. The sync reports partial coverage when the fork or PR listing reaches its page cap. If a webhook changes the stored address while a sync is finishing, the sync stores nothing and asks you to run it again. Webhook jobs never carry text that looks like a credential, including a repository name. If a repository is renamed to such a name, Spoon retires the old address when it next stores a fork or processes an eligible fork PR (opened, reopened, closed or edited). A synchronize event returns before the repository update. Spoon cannot learn the new address from these events. The card stays offline until you run `pnpm sync NEW_OWNER/NEW_NAME`.
 
 ## How the pieces fit
 
@@ -76,6 +77,23 @@ A widget request checks the repository's visibility and stats revision in Postgr
 GitHub webhooks arrive at `POST /webhooks/github`. The server verifies the HMAC signature over the raw body, deduplicates by delivery ID, puts the job on a BullMQ queue and answers `202`. The worker commits stats before checking for advisories. In `webhook_deliveries`, `outcome` describes ingestion, and `warning_outcome` and `warning_detail` describe the GitHub comment. A warning can be posted, skipped, deferred, failed, or unresolved. Spoon retries temporary failures and waits for GitHub's indicated retry time when rate limited. An unconfirmed post is retried through marker lookup so it cannot produce a second comment.
 
 An unacknowledged queue submission remains eligible for GitHub redelivery under the same delivery ID. When reconciling a comment, Spoon verifies that the hidden marker belongs to its own GitHub App.
+
+`accepted_receipts` counts every receipt Spoon accepted for a delivery, and `duplicate_receipts` counts the repeats. `webhook_delivery_warnings` holds one outcome per advisory type (`default-branch`, `source-unavailable`, `secret-scan`), while `warning_outcome` stays as the webhook worker's summary.
+
+## Secret scanning
+
+Off by default. With `SECRET_SCANNING_ENABLED=true` and a configured GitHub App, the worker scans lines added by open public PRs when they are opened, reopened or pushed to. Drafts and same-repository PRs are included. It posts one comment per PR and edits that comment when a later scan has something to report. The comment names the head and base commits it covers.
+
+- It matches known credential formats only and never tests whether one works.
+- Source and matched values stay in memory. PostgreSQL keeps identifiers, status and counts in `secret_scans`, and Redis jobs carry identifiers only.
+- Grant the App Contents read access for commit comparisons. Spoon compares the exact base and head commits. GitHub returns at most 300 files in a comparison, and Spoon examines up to 5 MiB of patches. The response can exceed that budget. Larger PRs report incomplete coverage. Added lines longer than 512 Ki UTF-16 code units are skipped and count as incomplete coverage. The comment says when files were skipped, and shows at most 20 findings.
+- A clean scan posts nothing. It leaves an existing comment unchanged unless a write raced a push or retarget, or the worker lost confirmation of an edit. In those cases Spoon corrects the comment without declaring earlier findings resolved. A deleted comment is not posted again.
+- The worker first checks the base commit reported by the webhook. If GitHub never confirms that base, the row ends `superseded` with `pull request base changed` instead of crediting the delivery with an older comparison. If GitHub confirms the base and then reports a retarget during the scan, the worker updates `requested_base_sha` and scans the new base unless a newer request took over. A retarget event moves a pending scan to the new base, as well as one that closed only because GitHub showed the new base first. It does not rescan a finished comparison. The completed row may therefore cover a different base than the webhook reported.
+- While a scan publishes, webhooks that open, push to or retarget the same PR step aside and are retried a second later, so their stats arrive after the scan. Other deliveries continue.
+- Rate limits on scan reads and secret advisory writes delay only that scan. Scans still respect installation cooldowns set by other advisories.
+- Set the switch to `false` and restart the worker to stop. Existing comments stay, and unfinished scans wait in PostgreSQL.
+
+In `secret_scans`, `blocked` means access must change first (private repository, missing grant, suspended App), `failed` means the retry budget ran out (five attempts plus one repair for an advisory whose comment may be outdated or unconfirmed), and `superseded` means the PR closed or the head or base changed. If an abandoned comment edit surfaces after completion, recovery grants one more repair for that edit and preserves the attempt count. Once the normal attempts are used up, a repair that fails is final, and one that met a retarget or whose worker died may start again, up to three starts in total. Only one worker runs an attempt at a time, and a dead worker's claim expires after two minutes. If a slow worker outlives its claim and still succeeds, its result replaces a `failed` status, unless a newer event changed the comparison. After fixing the cause, push again or reopen the PR to request a new scan. If GitHub rejected the comment itself, first release it with `recover_pr_warning` (below) and the marker `<!-- spoon:potential-secrets -->`. If a delivery's `secret-scan` outcome stays `unresolved`, the worker stopped or lost contact while posting, and Spoon will not risk a duplicate. Follow the `confirmed-unsent` steps below with the same marker.
 
 ## Local verification
 
@@ -128,8 +146,6 @@ Find the warning by repository GitHub ID, PR number and exact hidden marker in
 `pull_request_warnings`. After repairing permissions for a rejected POST, run
 `SELECT recover_pr_warning(123, 42, '<!-- spoon:pr-from-default-branch -->', 'permission-repaired');`
 with the affected warning's identifiers. A true result releases that warning.
-Retry the retained failed delivery job using BullMQ's `Job.retry()`, or process
-a new eligible delivery. Both paths check the GitHub marker before sending.
 
 For an unconfirmed POST, first stop and drain workers that could still dispatch
 it. Check GitHub and the original request trace. A missing marker alone is
@@ -137,7 +153,35 @@ insufficient evidence. Use the same function with `confirmed-unsent` only when
 independent evidence proves the request never went out. Otherwise keep the
 claim for read-only marker reconciliation. A confirmed posted claim stays final.
 
-On a rolling upgrade, stop legacy consumers before enabling the new public
-origin. Run the migrations and replace the webhook receiver and workers.
-Redeliver any private-repository deliveries acknowledged by a legacy worker
-during cutover. The signed receiver applies revocation before acknowledgement.
+After a safe release, restart work according to the advisory type.
+
+- **Default branch or unavailable source** — Retry the retained failed webhook
+  job with BullMQ's `Job.retry()` or process a new eligible delivery.
+- **Secret scan** — With scanning enabled, push a new commit or reopen the PR.
+  Releasing the claim leaves a terminal scan closed. Retrying the webhook skips
+  committed ingestion, and recovery only queues pending scans. Verify that a
+  fresh scan completes in `secret_scans`.
+
+### Webhook queue upgrades and rollbacks
+
+Filtered webhook jobs use `github-webhooks-v2`, even with scanning disabled.
+Legacy workers on `github-webhooks` require raw branch names and cannot safely
+process these jobs.
+
+1. For an upgrade, stop the old receiver and drain `github-webhooks` with workers
+   compatible with its payloads. Wait for waiting, active and delayed legacy jobs
+   to finish. If filtered jobs already entered that queue,
+   use the filtered-payload release that still listens there. Stop those workers,
+   run migrations, then start the v2 workers and receiver.
+2. For rollback, stop the v2 receiver first. Keep compatible workers running
+   until waiting, active and delayed v2 jobs finish. Resolve failed jobs with
+   compatible workers before retiring them. If draining must wait, preserve the
+   queue and resume it with v2 workers. Never copy filtered jobs to the legacy
+   queue or rely on redelivery of acknowledged IDs.
+3. An older release does not record when it saw a repository's address. After
+   upgrading again, run `pnpm sync OWNER/REPO` for any repository renamed in the
+   meantime. Let the queue drain first. A delivery that GitHub sends after the sync
+   counts as newer, so if it carries an old address, run the sync again.
+4. Start the matching legacy workers and receiver together. Redeliver any
+   private-repository deliveries acknowledged by a legacy worker during
+   cutover to the upgraded receiver so it can repair widget visibility.

@@ -1,11 +1,11 @@
 import pg from "pg";
-import { beforeAll, afterAll, afterEach, describe, it, expect } from "vitest";
+import { beforeAll, beforeEach, afterAll, afterEach, describe, it, expect } from "vitest";
 import { env } from "../src/config/env.js";
 import { buildApp } from "../src/app.js";
 import { RepoNotFoundError } from "../src/services/github.js";
 import { migrate } from "../src/db/migrate.js";
-import { syncRepository } from "../src/services/sync.js";
-import { processWebhook } from "../src/services/webhook-handlers.js";
+import { SyncConflictError, syncRepository } from "../src/services/sync.js";
+import { processWebhook, webhookJobPayload } from "../src/services/webhook-handlers.js";
 import { getWidgetData } from "../src/services/widget-data.js";
 import { forkEvent, pullRequestEvent } from "./fixtures/webhook.js";
 import type { Fetched, GitHubClient, GitHubFork, GitHubPullRequest, GitHubRepo } from "../src/types/github.js";
@@ -221,6 +221,36 @@ describe("syncRepository", () => {
     await syncRepository(pool, fakeClient({ forks: [fork(1)], prs: [] }), OWNER, "demo");
     const { rows } = await pool.query("SELECT github_id FROM repositories WHERE lower(owner) = lower($1)", [OWNER]);
     expect(rows.map((r) => Number(r.github_id))).toEqual([REPO_ID]);
+  });
+
+  describe("when a filtered webhook lands during the sync", () => {
+    // This name looks like a credential, so the webhook can only store a placeholder for it.
+    const name = "gh" + "p_" + "a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6q7R8";
+    const deliveryId = "sync-test-filtered";
+    const renamed = () => processWebhook(pool, { deliveryId, event: "fork", payload: webhookJobPayload("fork", forkEvent({
+      repo: { id: REPO_ID, owner: OWNER, name, forksCount: 1 }, forkId: 9_200_001, forkerId: 9_100_001, forkerLogin: "forker1",
+    })) });
+    const stored = async () => (await pool.query("SELECT name, widget_enabled FROM repositories WHERE github_id = $1", [REPO_ID])).rows[0];
+    beforeEach(async () => { await syncRepository(pool, fakeClient({ forks: [], prs: [] }), OWNER, "demo"); });
+    afterEach(async () => { await pool.query("DELETE FROM webhook_deliveries WHERE delivery_id = $1", [deliveryId]); });
+
+    it("restores the address that GitHub confirmed afterwards", async () => {
+      const client = fakeClient({ repo: { name }, forks: [fork(1)], prs: [] });
+      client.listForks = async () => { await renamed(); return { items: [fork(1)], complete: true }; };
+      expect((await syncRepository(pool, client, OWNER, name)).repository).toBe(`${OWNER}/${name}`);
+      expect(await stored()).toEqual({ name, widget_enabled: true });
+    });
+
+    it("asks for another run instead of reporting an address it did not publish", async () => {
+      const client = fakeClient({ repo: { name }, forks: [fork(1)], prs: [] });
+      const { getRepo } = client;
+      let reads = 0;
+      client.getRepo = async (...args) => { if (++reads === 2) await renamed(); return getRepo(...args); };
+      await expect(syncRepository(pool, client, OWNER, name)).rejects.toBeInstanceOf(SyncConflictError);
+      expect((await stored()).name).toBe(`[redacted-${REPO_ID}]`);
+      await syncRepository(pool, client, OWNER, name); // the advice in the error works
+      expect(await stored()).toEqual({ name, widget_enabled: true });
+    });
   });
 
   it("rolls everything back if any write fails", async () => {

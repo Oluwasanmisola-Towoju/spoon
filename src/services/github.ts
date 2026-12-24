@@ -1,13 +1,21 @@
+import { headShaSchema } from "../types/secret-scan.js";
 import { Octokit }  from "@octokit/rest";
+import { z } from "zod";
 import type {
     Fetched,
+    InstallationAccess,
     GitHubClient,
     GitHubFork,
     GitHubPullRequest,
     GitHubUser,
+    PullRequestPatches,
+    PullRequestReader,
 } from "../types/github.js";
+import { throwCommentError } from "./github-app.js";
 
 const PER_PAGE = 100; // max allowed by GitHub
+const MAX_COMPARE_FILES = 300; // GitHub only includes files on the first comparison page
+const MAX_PATCH_BYTES = 5 * 1024 * 1024; // all patches of one scan together
 const DEFAULT_MAX_PAGES = 10; // cap how many pages we fetch to protect rate limit
 
 // using custom errrors instead of parsing message strings makes it easier to handle specific errors in the sync service
@@ -167,4 +175,103 @@ export function createGitHubClient(octokit: Octokit, maxPages = DEFAULT_MAX_PAGE
             return { items, complete } satisfies Fetched<GitHubPullRequest>;
         }
     };
+}
+
+// Octokit returns malformed JSON as plain text, so check the shape before using it.
+const filesSchema = z.array(z.object({
+    filename: z.string(),
+    status: z.string(),
+    additions: z.number().int(),
+    changes: z.number().int(),
+    contents_url: z.url(), // ends in "?ref=<commit>", naming the head this listing describes
+    patch: z.string().optional(),
+}));
+
+const livePullRequestSchema = z.object({
+    state: z.string(),
+    head: z.object({ sha: headShaSchema }),
+    changed_files: z.number().int().nonnegative(),
+    base: z.object({ sha: headShaSchema, repo: z.object({ private: z.boolean() }) }),
+});
+
+// Validation details can quote the response, so replace them with a fixed message.
+export function parseResponse<T>(schema: z.ZodType<T>, data: unknown): T {
+    const parsed = schema.safeParse(data);
+    if (!parsed.success) throw new Error("GitHub returned an unexpected response");
+    return parsed.data;
+}
+
+// Reads one PR by repository ID, so a renamed or recreated repository cannot redirect the request.
+export function createPullRequestReader(octokit: Octokit): PullRequestReader {
+    // The error translator drops GitHub's response text, which could quote source code.
+    const get = (route: string, parameters: Record<string, unknown>) => octokit.request(`GET ${route}`, {
+        ...parameters, request: { redirect: "error", signal: AbortSignal.timeout(10_000) },
+    }).catch(throwCommentError);
+
+    return {
+        async getPullRequest(repositoryId, number) {
+            const { data } = await get("/repositories/{repositoryId}/pulls/{number}", { repositoryId, number });
+            const pr = parseResponse(livePullRequestSchema, data);
+            return { open: pr.state === "open", headSha: pr.head.sha, baseSha: pr.base.sha, changedFiles: pr.changed_files, private: pr.base.repo.private };
+        },
+
+        async listPatches(repositoryId, _number, live) {
+            const result: PullRequestPatches = { files: [], skippedFiles: 0, moreFiles: false };
+            const wrongHead = () => new Error("GitHub listed files for a different head");
+            let bytesLeft = MAX_PATCH_BYTES;
+            let listed = 0;
+            let headConfirmed = false;
+
+            // Pin both revisions so a temporary retarget cannot substitute another PR diff.
+            const { data } = await get("/repositories/{repositoryId}/compare/{basehead}", {
+                repositoryId, basehead: `${live.baseSha}...${live.headSha}`, per_page: 1,
+            });
+            const comparison = parseResponse(z.object({
+                base_commit: z.object({ sha: headShaSchema }), files: z.array(z.unknown()),
+            }), data);
+            if (comparison.base_commit.sha !== live.baseSha) throw new Error("GitHub compared a different base");
+            // Link headers paginate commits, never files. Bound unexpected oversized responses too.
+            result.moreFiles = comparison.files.length > MAX_COMPARE_FILES;
+            for (const file of parseResponse(filesSchema, comparison.files.slice(0, MAX_COMPARE_FILES))) {
+                listed += 1;
+                // Deletions can name the base commit. File counts alone never verify a head.
+                const matches = new URL(file.contents_url).searchParams.get("ref") === live.headSha;
+                const noPatchNeeded = file.status === "removed" || file.status === "unchanged";
+                if (!matches && !noPatchNeeded) throw wrongHead();
+                if (matches) headConfirmed = true;
+                if (noPatchNeeded) {
+                    if (!matches) result.skippedFiles += 1;
+                    continue;
+                }
+                if (file.status === "renamed" && file.patch === undefined && file.changes === 0) continue;
+                // GitHub omits patches for binary and oversized files without saying which applies.
+                const size = Buffer.byteLength(file.patch ?? "");
+                if (file.patch === undefined || size > bytesLeft) {
+                    result.skippedFiles += 1;
+                    continue;
+                }
+                bytesLeft -= size;
+                result.files.push({ path: file.filename, additions: file.additions, patch: file.patch });
+            }
+            // A size mismatch without any verified head is evidence of a stale listing.
+            if (!headConfirmed && !result.moreFiles && listed !== live.changedFiles) throw wrongHead();
+            // An empty page provides no commit evidence, even when GitHub reports zero changes.
+            if (!listed || listed < live.changedFiles) result.moreFiles = true;
+            return result;
+        },
+    };
+}
+
+const installationSchema = z.object({
+    suspended_at: z.string().nullish(),
+    permissions: z.object({ pull_requests: z.string().optional() }),
+});
+
+// Keep GitHub permission names and response diagnostics inside the adapter.
+export async function readInstallationAccess(app: Octokit, installationId: number): Promise<InstallationAccess> {
+    const { data } = await app.request("GET /app/installations/{installation_id}", {
+        installation_id: installationId, request: { redirect: "error", signal: AbortSignal.timeout(10_000) },
+    }).catch(throwCommentError);
+    const { suspended_at, permissions } = parseResponse(installationSchema, data);
+    return { suspended: Boolean(suspended_at), canWritePullRequests: permissions.pull_requests === "write" };
 }

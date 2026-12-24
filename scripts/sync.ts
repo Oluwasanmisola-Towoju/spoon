@@ -7,7 +7,7 @@ import {
     RateLimitError,
     RepoNotFoundError
 } from "../src/services/github.js";
-import { syncRepository } from "../src/services/sync.js";
+import { SyncConflictError, syncRepository } from "../src/services/sync.js";
 
 // use by: pnpm sync owner/repo
 const target = process.argv[2] ?? "";
@@ -40,6 +40,7 @@ catch (error) {
     // Dependency errors can include request headers or PostgreSQL connection details.
     if (
         error instanceof RepoNotFoundError ||
+        error instanceof SyncConflictError ||
         error instanceof BadCredentialsError ||
         error instanceof RateLimitError
     ) {

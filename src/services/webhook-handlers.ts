@@ -1,6 +1,9 @@
+import { createHash } from "node:crypto";
+import { resemblesCredential } from "./secret-scanner.js";
 import type pg from "pg";
 import { z } from "zod";
 import type { WebhookJob } from "../types/webhook.js";
+import { requestScanForEvent } from "./secret-scan-store.js";
 import { observePullRequests, recordPrivateRepository, upsertForker, upsertRepository } from "./store.js";
 
 // a payload that can never succeed, however many times we retry (wrong shape,
@@ -22,6 +25,7 @@ const userSchema = z.object({
 });
 
 const repositorySchema = z.object({
+  slugDigest: z.string().regex(/^[a-f0-9]{64}$/).optional().catch(undefined),
   id: z.number().int(),
   name: z.string(),
   owner: z.object({ login: z.string() }),
@@ -61,6 +65,47 @@ const pullRequestEventSchema = z.object({
   repository: repositorySchema,
 });
 
+// Retain only fields consumed by ingestion, advisory checks and scan dispatch.
+// In particular, PR descriptions and edited text can contain entire source patches.
+const prJobSchema = pullRequestEventSchema.extend({
+  // Only the previous base commit matters. Edited bodies and branch names stay out of Redis.
+  changes: z.object({ base: z.object({ sha: z.object({ from: z.string() }) }) }).optional().catch(undefined),
+  installation: z.object({ id: z.number().int() }).nullish(),
+  pull_request: pullRequestEventSchema.shape.pull_request.extend({
+    merged: z.boolean().optional(),
+    head: z.object({
+      ref: z.string().optional(),
+      sha: z.string().optional(),
+      repo: z.object({ id: z.number().int(), default_branch: z.string().optional() }).nullable(),
+    }).transform(({ ref, repo, sha }) => ({
+      // Compare before redaction. Redis only needs the decision, never the branch names.
+      sha, repo: repo && { id: repo.id }, fromDefaultBranch: !!ref && ref === repo?.default_branch,
+    })),
+    base: z.object({ sha: z.string().optional(), repo: repositorySchema.pick({ id: true }).extend({
+      name: z.string().optional(), owner: repositorySchema.shape.owner.optional(),
+    }) }),
+  }),
+});
+
+export function webhookJobPayload(event: string, payload: unknown): unknown {
+  // A malformed event still reaches the worker for permanent failure accounting.
+  if (event !== "pull_request" && event !== "fork") return {};
+  const parsed = (event === "pull_request" ? prJobSchema : forkEventSchema).safeParse(payload);
+  if (!parsed.success) return {};
+
+  // Only the receiver may supply this identity. A filtered job can match a synced
+  // slug without putting the original name in Redis.
+  const repo = parsed.data.repository;
+  delete repo.slugDigest;
+  if (resemblesCredential(repo.owner.login) || resemblesCredential(repo.name)) {
+    repo.slugDigest = createHash("sha256").update(`${repo.owner.login}/${repo.name}`.toLowerCase()).digest("hex");
+  }
+
+  // Redact credential-shaped metadata before it can reach Redis, stats or branch advisories.
+  return JSON.parse(JSON.stringify(parsed.data, (_key, value) =>
+    typeof value === "string" && resemblesCredential(value) ? "[redacted]" : value));
+}
+
 // only these actions can change what we store about a PR. Others (labeled,
 // assigned, review_requested, ...) are ignored so the queue stays cheap.
 const TRACKED_PR_ACTIONS = new Set(["opened", "reopened", "closed", "edited"]);
@@ -75,12 +120,14 @@ function parse<T>(schema: z.ZodType<T>, payload: unknown, event: string): T {
 
 // ---- Handlers: one per event type. Each returns a short outcome string ----
 
-async function handleFork(client: pg.PoolClient, payload: unknown): Promise<string> {
+async function handleFork(client: pg.PoolClient, payload: unknown, receivedAt: string): Promise<string> {
   const event = parse(forkEventSchema, payload, "fork");
-  const repositoryId = await upsertRepository(client, {
+  const { id: repositoryId } = await upsertRepository(client, {
     id: event.repository.id,
     owner: event.repository.owner.login,
     name: event.repository.name,
+    slugDigest: event.repository.slugDigest,
+    slugObservedAt: receivedAt,
     forksCount: event.repository.forks_count,
     forksCountObservedAt: event.forkee.created_at,
   });
@@ -97,11 +144,13 @@ async function handleFork(client: pg.PoolClient, payload: unknown): Promise<stri
   return "stored fork";
 }
 
-async function handlePullRequest(client: pg.PoolClient, payload: unknown): Promise<string> {
+async function handlePullRequest(client: pg.PoolClient, payload: unknown, receivedAt: string, scanDeliveryId?: string): Promise<string> {
   const event = parse(pullRequestEventSchema, payload, "pull_request");
   const pr = event.pull_request;
 
-  await observePullRequests(client, [pr.id], [pr.updated_at]);
+  const advanced = await observePullRequests(client, [pr.id], [pr.updated_at]);
+  // Scan ordering ignores observations that only affect stats or other advisories.
+  if (scanDeliveryId) await requestScanForEvent(client, payload, scanDeliveryId, advanced === 1);
   if (!TRACKED_PR_ACTIONS.has(event.action)) return `ignored: action "${event.action}" is not tracked`;
 
   // Same rule as the REST sync: a PR is "from a fork" when its source repo
@@ -111,10 +160,12 @@ async function handlePullRequest(client: pg.PoolClient, payload: unknown): Promi
   if (!pr.user && pr.state === "open") return "ignored: author account was deleted";
 
   // A delayed PR snapshot must not replace the total obtained from a fork event or sync.
-  const repositoryId = await upsertRepository(client, {
+  const { id: repositoryId } = await upsertRepository(client, {
     id: event.repository.id,
     owner: event.repository.owner.login,
     name: event.repository.name,
+    slugDigest: event.repository.slugDigest,
+    slugObservedAt: receivedAt,
   });
   // Keep a closure with a deleted author so a delayed open event cannot trigger a warning.
   const forkerId = pr.user ? await upsertForker(client, {
@@ -160,7 +211,7 @@ async function handlePullRequest(client: pg.PoolClient, payload: unknown): Promi
 }
 
 // Commit stats and the delivery marker together so a retry can only replay an uncommitted write.
-export async function processWebhook(db: pg.Pool, job: WebhookJob): Promise<string> {
+export async function processWebhook(db: pg.Pool, job: WebhookJob, options: { scanSecrets?: boolean } = {}): Promise<string> {
   const client = await db.connect();
   try {
     await client.query("BEGIN");
@@ -191,10 +242,10 @@ export async function processWebhook(db: pg.Pool, job: WebhookJob): Promise<stri
     } else {
       switch (job.event) {
         case "fork":
-          outcome = await handleFork(client, job.payload);
+          outcome = await handleFork(client, job.payload, previous.received_at);
           break;
         case "pull_request":
-          outcome = await handlePullRequest(client, job.payload);
+          outcome = await handlePullRequest(client, job.payload, previous.received_at, options.scanSecrets ? job.deliveryId : undefined);
           break;
         default:
           outcome = `ignored: event "${job.event}" is not handled`;

@@ -1,11 +1,14 @@
+import { inspect } from "node:util";
 import { describe, it, expect } from "vitest";
 import { Octokit } from "@octokit/rest";
 import {
   BadCredentialsError,
   createGitHubClient,
+  createPullRequestReader,
   RateLimitError,
   RepoNotFoundError,
 } from "../src/services/github.js";
+import { CommentRateLimitError } from "../src/services/pr-checks.js";
 
 // these tests run the REAL Octokit SDK (real pagination, real header parsing)
 // but replace the network with a fake fetch that returns canned GitHub-shaped
@@ -123,5 +126,115 @@ describe("listForkPullRequests", () => {
     ]);
     expect(result.items[0].mergedAt).toBe("2026-02-02T00:00:00Z");
     expect(result.complete).toBe(true);
+  });
+});
+
+describe("listPatches", () => {
+  const MIB = 1024 * 1024;
+  const HEAD = "a".repeat(40);
+  const live = (changedFiles = 1) => ({ open: true, private: false, headSha: HEAD, baseSha: "d".repeat(40), changedFiles });
+  const file = (over: Record<string, unknown> = {}) =>
+    ({ filename: "a.ts", status: "modified", additions: 1, changes: 1, patch: "@@ -0,0 +1 @@\n+ok",
+      contents_url: `https://api.github.com/repos/o/r/contents/a.ts?ref=${HEAD}`, ...over });
+  // Only the first comparison page carries files. Further links paginate commits.
+  const comparison = (files: unknown[], base = live().baseSha) => fakeOctokit((url) => {
+    expect(url.pathname).toBe(`/repositories/42/compare/${live().baseSha}...${HEAD}`);
+    return { body: { base_commit: { sha: base }, files }, headers: nextLink(2) };
+  });
+
+  it("pins both commits and rejects another base even when the head matches", async () => {
+    const reader = createPullRequestReader(comparison([file()], "b".repeat(40)));
+    await expect(reader.listPatches(42, 7, live())).rejects.toThrow("different base");
+  });
+
+  it("rejects invalid live identifiers before scheduling a follow-up", async () => {
+    const reader = createPullRequestReader(fakeOctokit(() => ({ body: {
+      state: "open", head: { sha: "invalid" }, changed_files: 1, base: { sha: HEAD, repo: { private: false } },
+    } })));
+    await expect(reader.getPullRequest(42, 7)).rejects.toThrow("unexpected response");
+  });
+
+  it("bounds comparison files and distinguishes commit pagination from missing files", async () => {
+    const files = Array.from({ length: 300 }, () => file());
+    const reader = createPullRequestReader(comparison(files));
+    expect(await reader.listPatches(42, 7, live(300))).toMatchObject({ moreFiles: false });
+    expect(await reader.listPatches(42, 7, live(301))).toMatchObject({ moreFiles: true });
+    const oversized = await createPullRequestReader(comparison([...files, file()])).listPatches(42, 7, live(301));
+    expect(oversized.files).toHaveLength(300);
+    expect(oversized.moreFiles).toBe(true);
+  });
+
+  it("keeps exactly 5 MiB of patches and counts whatever does not fit", async () => {
+    // A two-byte character proves the limit counts bytes rather than characters.
+    const full = [file({ patch: "é".repeat(MIB) }), file({ patch: "x".repeat(3 * MIB) })];
+    const exact = await createPullRequestReader(comparison(full)).listPatches(42, 7, live());
+    expect(exact.files).toHaveLength(2);
+    expect(exact.skippedFiles).toBe(0);
+    const over = await createPullRequestReader(comparison([...full, file({ patch: "y" })])).listPatches(42, 7, live());
+    expect(over.files).toHaveLength(2);
+    expect(over).toMatchObject({ skippedFiles: 1, moreFiles: false });
+  });
+
+  it("counts files without a patch as skipped unless they were removed", async () => {
+    const octokit = comparison([
+      file({ filename: "big.json", patch: undefined, additions: 9000 }),
+      file({ filename: "logo.png", patch: undefined, additions: 0, status: "added" }), // binary files report no additions
+      file({ filename: "gone.ts", patch: undefined, additions: 0, status: "removed" }),
+      file({ filename: "kept.ts", additions: 4 }),
+    ]);
+    expect(await createPullRequestReader(octokit).listPatches(42, 7, live())).toEqual({
+      files: [{ path: "kept.ts", additions: 4, patch: "@@ -0,0 +1 @@\n+ok" }], skippedFiles: 2, moreFiles: false,
+    });
+  });
+
+  it("does not count a pure rename as a gap, but does count a renamed file whose changes are hidden", async () => {
+    const octokit = comparison([
+      file({ status: "renamed", patch: undefined, additions: 0, changes: 0 }),
+      file({ status: "renamed", patch: undefined, additions: 5, changes: 9 }),
+    ]);
+    expect((await createPullRequestReader(octokit).listPatches(42, 7, live())).skippedFiles).toBe(1);
+  });
+
+  it("reports unknown coverage when the listing ends before the PR's own file count", async () => {
+    const octokit = comparison([file()]);
+    expect(await createPullRequestReader(octokit).listPatches(42, 7, live(3))).toMatchObject({ moreFiles: true });
+  });
+
+  it("rejects a listing that cannot belong to the live head", async () => {
+    const removed = file({ status: "removed", contents_url: "https://api.github.com/repos/o/r/contents/a.ts?ref=base" });
+    const list = (body: unknown[], changedFiles: number) =>
+      createPullRequestReader(comparison(body)).listPatches(42, 7, live(changedFiles));
+    await expect(list([file({ contents_url: "https://api.github.com/repos/o/r/contents/a.ts?ref=other" })], 1)).rejects.toThrow("different head");
+    await expect(list([], 2)).rejects.toThrow("different head");
+    await expect(list([removed], 2)).rejects.toThrow("different head");
+    expect(await list([removed], 1)).toMatchObject({ skippedFiles: 1 });
+    expect(await list([{ ...removed, status: "unchanged" }], 1)).toMatchObject({ skippedFiles: 1 });
+    expect(await list([file({ status: "removed" })], 1)).toMatchObject({ skippedFiles: 0 });
+    expect(await list([], 0)).toMatchObject({ moreFiles: true });
+  });
+
+  it("never carries library error text out of the client", async () => {
+    const leaked = "gh" + "p_" + "a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6q7R8";
+    const logged: unknown[] = [];
+    const log = (...args: unknown[]) => void logged.push(args);
+    for (const respond of [
+      () => { throw new Error(`socket closed near ${leaked}`); },
+      () => new Response(`{"broken ${leaked}`, { headers: { "content-type": "application/json" } }),
+      () => Response.json({ message: leaked }, { status: 422 }),
+      () => Response.json({ message: leaked }, { status: 500 }),
+    ]) {
+      const octokit = new Octokit({ request: { fetch: async () => respond() }, log: { debug: log, info: log, warn: log, error: log } });
+      const error = await createPullRequestReader(octokit).listPatches(42, 7, live()).catch((e: unknown) => e);
+      expect(error).toBeInstanceOf(Error);
+      expect(inspect(error, { depth: 10, showHidden: true })).not.toContain(leaked);
+    }
+    expect(inspect(logged, { depth: 10 })).not.toContain(leaked);
+  });
+
+  it("reports when a rate-limited read may be retried", async () => {
+    const octokit = fakeOctokit(() => ({ status: 429, body: {}, headers: { "retry-after": "30" } }));
+    const error = await createPullRequestReader(octokit).listPatches(42, 7, live()).catch((e: unknown) => e);
+    expect(error).toBeInstanceOf(CommentRateLimitError);
+    expect((error as CommentRateLimitError).retryAt).toBeGreaterThan(Date.now() + 25_000);
   });
 });

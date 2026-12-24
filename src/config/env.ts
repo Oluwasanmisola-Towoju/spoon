@@ -1,7 +1,7 @@
 // better to read process.env once, validateit and export a typed object instead of reading process.env all over the codebase
 import { z } from "zod";
 
-const envSchema = z.object({
+export const envSchema = z.object({
     NODE_ENV: z.enum(["development", "test", "production"]).default("development"),
     PORT: z.coerce.number().int().positive().default(3000),
     HOST: z.string().default("0.0.0.0"),
@@ -23,6 +23,11 @@ const envSchema = z.object({
         }),
     GITHUB_APP_ID: z.string().regex(/^\d*$/).optional(),
     GITHUB_APP_PRIVATE_KEY_PATH: z.string().optional(),
+    // Off unless someone writes exactly "true". A typo stops startup instead of being guessed.
+    SECRET_SCANNING_ENABLED: z.preprocess(
+        (value) => value === "" ? undefined : value,
+        z.enum(["true", "false"]).default("false").transform((value) => value === "true"),
+    ),
     SMEE_URL: z.preprocess((value) => value === "" ? undefined : value, z.httpUrl().optional()),
 });
 

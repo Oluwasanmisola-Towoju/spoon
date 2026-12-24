@@ -113,7 +113,7 @@ describe("runPullRequestChecks", () => {
     const { apiFor, posted } = fakeApi();
     const outcome = await runPullRequestChecks(pool, apiFor, payload());
 
-    expect(outcome).toEqual({ status: "posted", detail: "posted default-branch warning" });
+    expect(outcome).toEqual({ status: "posted", detail: "posted default-branch warning", warning: "default-branch" });
     expect(posted).toHaveLength(1);
     expect(posted[0]).toContain(MAIN_BRANCH_MARKER);
     expect(posted[0]).toContain("@contributor");
@@ -134,7 +134,7 @@ describe("runPullRequestChecks", () => {
   it("does not post twice when the warning is already there", async () => {
     const { apiFor, posted } = fakeApi(true);
     const outcome = await runPullRequestChecks(pool, apiFor, payload());
-    expect(outcome).toEqual({ status: "skipped", detail: "warning already posted" });
+    expect(outcome).toEqual({ status: "skipped", detail: "warning already posted", warning: "default-branch" });
     expect(posted).toHaveLength(0);
   });
 
