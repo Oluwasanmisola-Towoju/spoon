@@ -57,6 +57,11 @@ export async function requestScanForEvent(client: pg.PoolClient, payload: unknow
     if (order.newer !== false) await client.query(
         `UPDATE secret_scan_pull_requests SET comparison_updated_at = $3
          WHERE repository_github_id = $1 AND pull_request_number = $2`, [scan.repositoryId, scan.number, pr.updated_at]);
+    // A worker may still finish a scan that was closed as failed, but not once a newer event has
+    // replaced its comparison. Raising the request count withdraws that permission.
+    if (fresher) await client.query(`UPDATE secret_scans SET requests = requests + 1
+        WHERE repository_github_id = $1 AND pull_request_number = $2 AND status = 'failed'
+          AND (head_sha <> $3 OR requested_base_sha IS DISTINCT FROM $4)`, [...keyOf(scan), pr.base.sha ?? null]);
     // Edits never enqueue work. A retarget only invalidates the exact old comparison,
     // so a delayed edit cannot supersede a result for a different base.
     if (event.data.action === "edited") {
@@ -112,10 +117,13 @@ const keyOf = (scan: SecretScanJob) => [scan.repositoryId, scan.number, scan.hea
 
 // Inside the publication transaction, keep a deferred retarget from changing the
 // comparison until commit. The initial standalone read releases its lock immediately.
-export async function loadPendingScan(db: Queryable, job: SecretScanJob): Promise<PendingScan | null> {
+// A worker that was already admitted may still finish a scan that a duplicate closed as failed.
+// That status only means the budget ran out, so it must not discard work that did succeed.
+export async function loadPendingScan(db: Queryable, job: SecretScanJob, admitted?: PendingScan): Promise<PendingScan | null> {
     const { rows } = await db.query<{ installation_id: string; delivery_id: string | null; requests: number; requested_base_sha: string | null; attempt_owner: string | null }>(
         `SELECT installation_id, delivery_id, requests, requested_base_sha, attempt_owner FROM secret_scans
-         WHERE repository_github_id = $1 AND pull_request_number = $2 AND head_sha = $3 AND status = 'pending' FOR UPDATE`, keyOf(job),
+         WHERE repository_github_id = $1 AND pull_request_number = $2 AND head_sha = $3
+           AND (status = 'pending' OR (status = 'failed' AND requests = $4::integer)) FOR UPDATE`, [...keyOf(job), admitted?.requests ?? null],
     );
     const row = rows[0];
     return row ? { ...job, installationId: Number(row.installation_id), deliveryId: row.delivery_id, requests: row.requests, requestedBaseSha: row.requested_base_sha, owner: row.attempt_owner } : null;
@@ -123,8 +131,8 @@ export async function loadPendingScan(db: Queryable, job: SecretScanJob): Promis
 
 // Count the attempt before doing any work, so a crash still uses up part of the budget.
 // Claim it for one worker. Two minutes outlast the reads made before publication, which each time
-// out after ten seconds. Publication itself holds a row lock, and closing
-// waits behind it, so an expired claim cannot cancel a worker that is about to publish.
+// out after ten seconds. An expired claim lets another worker start,
+// but if that one runs out of budget, the first can still publish its result (see loadPendingScan).
 export async function startAttempt(db: Queryable, scan: PendingScan, owner: string) {
     const { rows } = await db.query<{ attempts: number; recovered: boolean }>(
         `UPDATE secret_scans SET attempts = attempts + 1, attempt_owner = $5, attempt_expires_at = now() + interval '2 minutes'
@@ -135,6 +143,16 @@ export async function startAttempt(db: Queryable, scan: PendingScan, owner: stri
     return rows[0] ?? null;
 }
 
+// An admitted worker wrote its comment after a duplicate closed the scan as failed, and then hit
+// an error. Reopen the scan so the comment is corrected. The limit on starts still applies.
+export async function reopenForRepair(db: Queryable, scan: PendingScan): Promise<void> {
+    await db.query(`UPDATE secret_scans s SET status = 'pending', attempt_owner = $4, attempt_expires_at = now() + interval '2 minutes', detail = NULL, finished_at = NULL
+        FROM pull_request_warnings w WHERE s.repository_github_id = $1 AND s.pull_request_number = $2 AND s.head_sha = $3
+          AND s.status = 'failed' AND s.requests = $5 AND w.repository_github_id = s.repository_github_id
+          AND w.pull_request_number = s.pull_request_number AND w.marker = $6 AND w.updating AND w.state = 'posted'`,
+        [...keyOf(scan), scan.owner, scan.requests, SECRET_ADVISORY_MARKER]);
+}
+
 // Let the next attempt start without waiting for the claim to expire.
 export async function releaseAttempt(db: Queryable, scan: PendingScan): Promise<void> {
     await db.query(`UPDATE secret_scans SET attempt_owner = NULL, attempt_expires_at = NULL
@@ -143,12 +161,14 @@ export async function releaseAttempt(db: Queryable, scan: PendingScan): Promise<
 }
 
 // Record a retarget that GitHub reported after confirming the requested base. Runs outside the
-// worker's transaction, so the rollback that follows cannot erase it.
+// worker's transaction, so the rollback that follows cannot erase it. A worker that lost its claim
+// must not redirect the one that replaced it.
 export async function moveRequestedBase(db: Queryable, scan: PendingScan, baseSha: string): Promise<void> {
     await db.query(`UPDATE secret_scans SET requested_base_sha = $5
         WHERE repository_github_id = $1 AND pull_request_number = $2 AND head_sha = $3
-          AND status = 'pending' AND requested_base_sha IS NOT DISTINCT FROM $4 AND requests = $6`,
-        [...keyOf(scan), scan.requestedBaseSha, baseSha, scan.requests]);
+          AND status = 'pending' AND requested_base_sha IS NOT DISTINCT FROM $4 AND requests = $6
+          AND attempt_owner IS NOT DISTINCT FROM $7`,
+        [...keyOf(scan), scan.requestedBaseSha, baseSha, scan.requests, scan.owner]);
 }
 
 // Close a scan without a result. Returns false when a newer event asked for the same head meanwhile,
@@ -175,10 +195,11 @@ export async function lockPullRequest(client: pg.PoolClient, scan: SecretScanJob
 export async function completeScan(client: pg.PoolClient, scan: PendingScan, result: PullRequestScan, detail: string, baseSha: string): Promise<string | null> {
     // RETURNING identifies the delivery that owns the row at the instant of completion.
     // A newer event may have asked for another comparison meanwhile, so require the one scanned.
+    // The caller holds the row and has checked that a failed scan is still its own request.
     const { rows } = await client.query<{ delivery_id: string | null }>(
         `UPDATE secret_scans SET status = 'completed', finding_count = $4, skipped_files = $5, more_files = $6,
          complete = $7, detail = $8, base_sha = $9, finished_at = now()
-         WHERE repository_github_id = $1 AND pull_request_number = $2 AND head_sha = $3 AND status = 'pending'
+         WHERE repository_github_id = $1 AND pull_request_number = $2 AND head_sha = $3 AND status IN ('pending', 'failed')
            AND (requested_base_sha IS NULL OR requested_base_sha = $9) RETURNING delivery_id`,
         [...keyOf(scan), result.findings.length, result.skippedFiles, result.moreFiles, result.complete, detail, baseSha],
     );
@@ -203,7 +224,7 @@ export async function trackEdit(db: Queryable, scan: SecretScanJob): Promise<str
 }
 
 // How often a repair may start beyond the normal budget. A failure there is final, so only
-// a worker that died leaves another start.
+// a retarget or a worker that died leaves another start.
 export const MAX_REPAIR_STARTS = 3;
 
 // Consume abandoned edits atomically under the same PR lock as publication.

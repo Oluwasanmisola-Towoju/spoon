@@ -183,9 +183,10 @@ describe.skipIf(!up)("signed webhook -> secret scan", () => {
     const job = { repositoryId: REPO.id, number: 5, headSha: A };
     const pending = await loadPendingScan(pool, job);
     // Simulate the interval between the worker rollback and its deferred update.
-    await startAttempt(pool, pending!, randomUUID());
+    const owner = randomUUID();
+    await startAttempt(pool, pending!, owner);
     const latest = await stack.deliver({ updatedAt: "2026-04-02T00:00:00Z" });
-    await moveRequestedBase(pool, pending!, C);
+    await moveRequestedBase(pool, { ...pending!, owner }, C);
     expect((await scan(A)).requested_base_sha).toBe(github.base);
     await stack.deliver({ baseSha: B });
     expect(await scan(A)).toMatchObject({ requested_base_sha: github.base, delivery_id: latest });
@@ -666,7 +667,7 @@ describe.skipIf(!up)("signed webhook -> secret scan", () => {
       github.intercept = async request => {
         if (!request.endsWith("/comments") || move) return;
         // A previous attempt rolled back and is following a retarget during this lookup.
-        move = moveRequestedBase(pool, pending!, B);
+        move = moveRequestedBase(pool, { ...pending!, owner: (await scan(A)).attempt_owner }, B);
         await Promise.race([move, new Promise(resolve => setTimeout(resolve, 100))]);
       };
       stack.scanWorker.resume();
@@ -889,6 +890,88 @@ describe.skipIf(!up)("signed webhook -> secret scan", () => {
       expect(github.comments[0].body).toContain("src/a.ts");
     });
 
+    it.each(["recovered repair", "fifth attempt"])("keeps the result of a %s that outlived its claim", async (kind) => {
+      if (kind === "recovered repair") {
+        await grantRepair();
+        await pool.query("UPDATE secret_scans SET attempts = 8 WHERE repository_github_id = $1", [REPO.id]); // the last start
+      } else {
+        await stack.scanWorker.pause();
+        await stack.deliver();
+        await pool.query("UPDATE secret_scans SET attempts = 4 WHERE repository_github_id = $1", [REPO.id]);
+      }
+      let taken = false;
+      github.intercept = async (request) => {
+        if (!request.includes("/compare/") || taken) return;
+        taken = true; // this worker has not reached the publication lock yet
+        await expireClaim();
+        expect(await run()).toMatchObject({ terminal: true });
+        expect((await scan(A)).status).toBe("failed");
+      };
+      expect(await run()).toEqual({ retry: false });
+      expect((await scan(A)).status).toBe("completed");
+      expect(github.comments).toHaveLength(1);
+      expect(github.comments[0].body).toContain("src/a.ts");
+      expect(await deliveryOutcome((await scan(A)).delivery_id)).toBe("posted");
+    });
+
+    it.each(["retarget", "error"])("corrects the comment when a %s interrupts a worker that outlived its claim", async (kind) => {
+      await stack.scanWorker.pause();
+      await stack.deliver();
+      await pool.query("UPDATE secret_scans SET attempts = 4 WHERE repository_github_id = $1", [REPO.id]);
+      let taken = false;
+      github.intercept = async (request) => {
+        if (!request.includes("/compare/") || taken) return;
+        taken = true;
+        await expireClaim();
+        await run(); // closes the scan as failed
+        if (kind === "error") github.intercept = (later) => {
+          if (later.includes("/pulls/") && github.comments.length) { github.intercept = undefined; throw new Error("offline"); }
+        };
+      };
+      github.afterWrite = () => { github.afterWrite = undefined; if (kind === "retarget") github.base = B; };
+      expect(await run()).toMatchObject({ retry: true });
+      expect((await scan(A)).status).toBe("pending");
+      expect(await run()).toEqual({ retry: false });
+      expect(await scan(A)).toMatchObject({ status: "completed", base_sha: github.base, attempts: 7 });
+      expect(github.comments[0].body).toContain(github.base.slice(0, 12));
+      expect(github.comments).toHaveLength(1);
+    });
+
+    it.each([
+      ["push", { action: "synchronize", headSha: B }],
+      ["retarget", { action: "edited", baseSha: C, previousBase: "d".repeat(40) }],
+    ])("drops the result of a worker that outlived its claim when a newer %s arrived", async (_name, event) => {
+      await stack.scanWorker.pause();
+      await stack.deliver();
+      await pool.query("UPDATE secret_scans SET attempts = 4 WHERE repository_github_id = $1", [REPO.id]);
+      let taken = false;
+      github.intercept = async (request) => {
+        if (!request.includes("/compare/") || taken) return;
+        taken = true;
+        await expireClaim();
+        await run(); // closes the scan as failed
+        await stack.deliver({ ...event, updatedAt: "2026-04-02T00:00:00Z" }); // GitHub's reads still show the old state
+      };
+      expect(await run()).toEqual({ retry: false });
+      expect((await scan(A)).status).toBe("failed");
+      expect(github.comments).toEqual([]);
+    });
+
+    it("follows a retarget that happens during a repair beyond the normal budget", async () => {
+      await grantRepair();
+      github.afterWrite = () => {
+        github.afterWrite = undefined;
+        github.base = B;
+        github.files = [];
+        github.addFile("new-base.ts", TOKEN);
+      };
+      expect(await run()).toMatchObject({ retry: true });
+      expect(await scan(A)).toMatchObject({ status: "pending", requested_base_sha: B });
+      expect(await run()).toEqual({ retry: false });
+      expect(await scan(A)).toMatchObject({ status: "completed", base_sha: B, attempts: 8 });
+      expect(github.comments[0].body).toContain("new-base.ts");
+    });
+
     it("lets a worker waiting to publish finish before an exhausted duplicate can close the scan", async () => {
       await stack.scanWorker.pause();
       await stack.deliver();
@@ -932,7 +1015,7 @@ describe.skipIf(!up)("signed webhook -> secret scan", () => {
       expect(github.requests).toEqual([]);
     });
 
-    it("does not let a worker that lost its claim close the scan", async () => {
+    it("does not let a worker that lost its claim close or redirect the scan", async () => {
       await stack.scanWorker.pause();
       await stack.deliver();
       const pending = (await loadPendingScan(pool, { repositoryId: REPO.id, number: 5, headSha: A }))!;
@@ -941,6 +1024,8 @@ describe.skipIf(!up)("signed webhook -> secret scan", () => {
       await expireClaim();
       await startAttempt(pool, pending, next);
       expect(await closeScan(pool, { ...pending, owner: slow }, "failed", "late")).toBe(false);
+      await moveRequestedBase(pool, { ...pending, owner: slow }, B);
+      expect((await scan(A)).requested_base_sha).toBe(github.base);
       expect(await closeScan(pool, { ...pending, owner: next }, "failed", "current")).toBe(true);
     });
 

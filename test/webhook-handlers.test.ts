@@ -44,6 +44,17 @@ describe("fork events", () => {
     expect(rows[0].name).toBe("renamed");
   });
 
+  it("protects an address that an older release stored after a rollback", async () => {
+    const deliveryId = "handler-test-rollback";
+    await run("fork", forkEvent());
+    await pool.query("INSERT INTO webhook_deliveries (delivery_id, event) VALUES ($1, 'fork')", [deliveryId]);
+    // The older release renames without knowing about slug_observed_at.
+    await pool.query("UPDATE repositories SET name = 'renamed' WHERE github_id = $1", [DEMO_REPO.id]);
+    await processWebhook(pool, { deliveryId, event: "fork", payload: forkEvent() });
+    const { rows } = await pool.query("SELECT name FROM repositories WHERE github_id = $1", [DEMO_REPO.id]);
+    expect(rows[0].name).toBe("renamed");
+  });
+
   it.each(["older", "newer", "equal"])("orders a queued real slug against a holder with %s timing", async order => {
     const deliveryId = "handler-test-real";
     const holder = 7499883;

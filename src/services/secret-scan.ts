@@ -5,7 +5,7 @@ import type { SecretScanJob } from "../types/secret-scan.js";
 import { CommentRateLimitError, CommentRejectedError, installationDeadline } from "./pr-checks.js";
 import type { ScanClient } from "./scan-client.js";
 import { applyAdvisory, planAdvisory, UnconfirmedPostError, type AdvisoryResult } from "./secret-advisory-delivery.js";
-import { closeScan, completeScan, loadPendingScan, lockPullRequest, MAX_REPAIR_STARTS, moveRequestedBase, needsRepair, releaseAttempt, requestScan, trackEdit, startAttempt, type PendingScan } from "./secret-scan-store.js";
+import { closeScan, completeScan, loadPendingScan, lockPullRequest, MAX_REPAIR_STARTS, moveRequestedBase, needsRepair, releaseAttempt, reopenForRepair, requestScan, trackEdit, startAttempt, type PendingScan } from "./secret-scan-store.js";
 import { SECRET_ADVISORY_MARKER } from "./secret-advisory.js";
 import { scanPullRequest } from "./secret-scanner.js";
 import { recordDeliveryWarning, withTransaction, type Queryable } from "./store.js";
@@ -83,7 +83,7 @@ async function runAttempt({ db, apiFor, enabled }: SecretScanDependencies, job: 
             return { retry: false, terminal: status !== "superseded" };
         });
     };
-    // Beyond the normal budget a failure closes the scan below, so only a dead worker leaves a start here.
+    // Beyond the normal budget a failure closes the scan below, so only a retarget or a dead worker leaves a start here.
     if (!recovered && attempt > MAX_ATTEMPTS && (attempt > MAX_ATTEMPTS + MAX_REPAIR_STARTS || !await needsRepair(db, scan))) return close("failed", "retry budget exhausted");
 
     const stop = async (state: Exclude<Eligibility, { kind: "eligible" }>): Promise<ScanOutcome> => {
@@ -130,7 +130,7 @@ async function runAttempt({ db, apiFor, enabled }: SecretScanDependencies, job: 
             await client.query("BEGIN");
             await lockPullRequest(client, scan);
             // A duplicate may have finished while this worker waited for the row lock.
-            const current = await loadPendingScan(client, job);
+            const current = await loadPendingScan(client, job, scan);
             if (!current) {
                 await client.query("COMMIT");
                 return { retry: false };
@@ -194,16 +194,19 @@ async function runAttempt({ db, apiFor, enabled }: SecretScanDependencies, job: 
     } catch (error) {
         // Access problems need a person, so stop. Everything else is retried within the budget.
         if (error instanceof CommentRejectedError) return close("blocked", error.message);
+        await reopenForRepair(db, scan);
         // A newer event may have set another requirement meanwhile. That one wins.
-        if (retargetedTo && attempt <= MAX_ATTEMPTS) await moveRequestedBase(db, scan, retargetedTo);
+        if (retargetedTo) await moveRequestedBase(db, scan, retargetedTo);
         const retryAt = error instanceof CommentRateLimitError ? error.retryAt : undefined;
         // Scan limits delay only this job, including limits on POST and PATCH.
         // Library diagnostics, including custom class names, may contain response data.
         console.error(`[worker] secret scan attempt ${attempt} failed`);
         const unconfirmed = error instanceof UnconfirmedPostError;
         const detail = unconfirmed ? "advisory post unconfirmed" : retryAt ? "GitHub rate limited the scan" : "GitHub or storage is unavailable";
-        if (attempt > MAX_ATTEMPTS || (attempt === MAX_ATTEMPTS && !await needsRepair(db, scan))) return close("failed", `${detail} (retry budget exhausted)`, unconfirmed ? "unresolved" : "failed");
-        await report(unconfirmed ? "unresolved" : "deferred", detail);
+        // A retarget during a repair is not a failure. The next start follows it, within the same limit.
+        if ((attempt > MAX_ATTEMPTS && !retargetedTo) || (attempt === MAX_ATTEMPTS && !await needsRepair(db, scan))) return close("failed", `${detail} (retry budget exhausted)`, unconfirmed ? "unresolved" : "failed");
+        // Leave the recorded outcome alone when another worker has already closed the scan.
+        if (await loadPendingScan(db, job)) await report(unconfirmed ? "unresolved" : "deferred", detail);
         return { ...retry, retryAt };
     }
 }
