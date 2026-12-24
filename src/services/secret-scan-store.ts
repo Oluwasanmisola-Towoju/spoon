@@ -12,6 +12,7 @@ export interface PendingScan extends SecretScanJob {
     deliveryId: string | null;
     requests: number;
     requestedBaseSha: string | null; // the comparison the owning event asked for, when it said
+    confirmedBaseSha: string | null; // the requested base, once GitHub has shown it live
     owner: string | null; // the run that has claimed the current attempt
 }
 
@@ -38,7 +39,7 @@ export async function requestScanForEvent(client: pg.PoolClient, payload: unknow
     if (event.data.action === "edited" && !event.data.changes?.base) return;
     // Serialize changes with the worker's final eligibility check and GitHub write.
     const scan = { repositoryId: pr.base.repo.id, number: pr.number, headSha: pr.head.sha };
-    await lockPullRequest(client, scan);
+    await lockForEvent(client, scan);
     // Before the first scan observation on upgrade, retain the legacy guard for existing requests.
     const { rows: [order] } = await client.query<{ older: boolean; newer: boolean | null }>(
         `SELECT comparison_updated_at > $3 AS older, comparison_updated_at < $3 AS newer
@@ -57,20 +58,23 @@ export async function requestScanForEvent(client: pg.PoolClient, payload: unknow
     if (order.newer !== false) await client.query(
         `UPDATE secret_scan_pull_requests SET comparison_updated_at = $3
          WHERE repository_github_id = $1 AND pull_request_number = $2`, [scan.repositoryId, scan.number, pr.updated_at]);
-    // A worker may still finish a scan that was closed as failed, but not once a newer event has
+    // A worker may still resume a scan that was closed as failed, but not once a newer event has
     // replaced its comparison. Raising the request count withdraws that permission.
     if (fresher) await client.query(`UPDATE secret_scans SET requests = requests + 1
         WHERE repository_github_id = $1 AND pull_request_number = $2 AND status = 'failed'
           AND (head_sha <> $3 OR requested_base_sha IS DISTINCT FROM $4)`, [...keyOf(scan), pr.base.sha ?? null]);
-    // Edits never enqueue work. A retarget only invalidates the exact old comparison,
-    // so a delayed edit cannot supersede a result for a different base.
+    // Edits never enqueue work. A retarget only affects the exact old comparison, so a delayed
+    // edit cannot touch a different base. It invalidates a result, and moves a scan still pending.
     if (event.data.action === "edited") {
         const previous = event.data.changes?.base.sha.from;
         if (previous && previous !== pr.base.sha) {
             await client.query(`UPDATE secret_scans SET status = 'superseded', detail = 'pull request base changed'
                 WHERE repository_github_id = $1 AND pull_request_number = $2 AND head_sha = $3
-                  AND ((base_sha = $4 AND status = 'completed')
-                    OR (requested_base_sha = $4 AND status = 'pending' AND $5))`, [pr.base.repo.id, pr.number, pr.head.sha, previous, fresher]);
+                  AND base_sha = $4 AND status = 'completed'`, [...keyOf(scan), previous]);
+            if (fresher) await client.query(`UPDATE secret_scans SET requested_base_sha = $5, confirmed_base_sha = NULL, requests = requests + 1,
+                  attempts = 0, repair_attempt = NULL
+                WHERE repository_github_id = $1 AND pull_request_number = $2 AND head_sha = $3
+                  AND requested_base_sha = $4 AND status = 'pending'`, [...keyOf(scan), previous, pr.base.sha ?? null]);
         }
         return;
     }
@@ -84,18 +88,20 @@ export async function requestScanForEvent(client: pg.PoolClient, payload: unknow
 }
 
 // Create a scan, or ask again when its result is missing, outdated, or may be overtaken by this event.
-// Reopening a finished scan drops any leftover claim, but a pending scan keeps its running worker.
+// A new comparison starts with a full retry budget. Reopening a finished scan drops any leftover
+// claim, but a pending scan keeps its running worker.
 export async function requestScan(db: Queryable, scan: SecretScanJob, installationId: number, deliveryId?: string, baseSha?: string, fresher = false): Promise<void> {
     await db.query(
         `INSERT INTO secret_scans (repository_github_id, pull_request_number, head_sha, installation_id, delivery_id, requested_base_sha)
          VALUES ($1, $2, $3, $4, $5, $7)
          ON CONFLICT (repository_github_id, pull_request_number, head_sha) DO UPDATE SET
-           status = 'pending', attempts = CASE WHEN secret_scans.status = 'pending' THEN secret_scans.attempts ELSE 0 END,
-           repair_attempt = CASE WHEN secret_scans.status = 'pending' THEN secret_scans.repair_attempt END,
+           status = 'pending', attempts = CASE WHEN secret_scans.status = 'pending' AND secret_scans.requested_base_sha IS NOT DISTINCT FROM EXCLUDED.requested_base_sha THEN secret_scans.attempts ELSE 0 END,
+           repair_attempt = CASE WHEN secret_scans.status = 'pending' AND secret_scans.requested_base_sha IS NOT DISTINCT FROM EXCLUDED.requested_base_sha THEN secret_scans.repair_attempt END,
            attempt_owner = CASE WHEN secret_scans.status = 'pending' THEN secret_scans.attempt_owner END,
            attempt_expires_at = CASE WHEN secret_scans.status = 'pending' THEN secret_scans.attempt_expires_at END,
            requests = secret_scans.requests + 1, installation_id = EXCLUDED.installation_id,
            delivery_id = COALESCE(EXCLUDED.delivery_id, secret_scans.delivery_id), requested_base_sha = EXCLUDED.requested_base_sha,
+           confirmed_base_sha = NULL,
            detail = NULL, requested_at = now(), finished_at = NULL
          WHERE secret_scans.status IN ('blocked', 'failed')
             OR (secret_scans.status = 'superseded' AND (EXCLUDED.delivery_id IS NOT NULL
@@ -117,22 +123,19 @@ const keyOf = (scan: SecretScanJob) => [scan.repositoryId, scan.number, scan.hea
 
 // Inside the publication transaction, keep a deferred retarget from changing the
 // comparison until commit. The initial standalone read releases its lock immediately.
-// A worker that was already admitted may still finish a scan that a duplicate closed as failed.
-// That status only means the budget ran out, so it must not discard work that did succeed.
-export async function loadPendingScan(db: Queryable, job: SecretScanJob, admitted?: PendingScan): Promise<PendingScan | null> {
-    const { rows } = await db.query<{ installation_id: string; delivery_id: string | null; requests: number; requested_base_sha: string | null; attempt_owner: string | null }>(
-        `SELECT installation_id, delivery_id, requests, requested_base_sha, attempt_owner FROM secret_scans
-         WHERE repository_github_id = $1 AND pull_request_number = $2 AND head_sha = $3
-           AND (status = 'pending' OR (status = 'failed' AND requests = $4::integer)) FOR UPDATE`, [...keyOf(job), admitted?.requests ?? null],
+export async function loadPendingScan(db: Queryable, job: SecretScanJob): Promise<PendingScan | null> {
+    const { rows } = await db.query<{ installation_id: string; delivery_id: string | null; requests: number; requested_base_sha: string | null; confirmed_base_sha: string | null; attempt_owner: string | null }>(
+        `SELECT installation_id, delivery_id, requests, requested_base_sha, confirmed_base_sha, attempt_owner FROM secret_scans
+         WHERE repository_github_id = $1 AND pull_request_number = $2 AND head_sha = $3 AND status = 'pending' FOR UPDATE`, keyOf(job),
     );
     const row = rows[0];
-    return row ? { ...job, installationId: Number(row.installation_id), deliveryId: row.delivery_id, requests: row.requests, requestedBaseSha: row.requested_base_sha, owner: row.attempt_owner } : null;
+    return row ? { ...job, installationId: Number(row.installation_id), deliveryId: row.delivery_id, requests: row.requests, requestedBaseSha: row.requested_base_sha, confirmedBaseSha: row.confirmed_base_sha, owner: row.attempt_owner } : null;
 }
 
 // Count the attempt before doing any work, so a crash still uses up part of the budget.
 // Claim it for one worker. Two minutes outlast the reads made before publication, which each time
 // out after ten seconds. An expired claim lets another worker start,
-// but if that one runs out of budget, the first can still publish its result (see loadPendingScan).
+// but if that one runs out of budget, the first can still publish its result (see resumeFailed).
 export async function startAttempt(db: Queryable, scan: PendingScan, owner: string) {
     const { rows } = await db.query<{ attempts: number; recovered: boolean }>(
         `UPDATE secret_scans SET attempts = attempts + 1, attempt_owner = $5, attempt_expires_at = now() + interval '2 minutes'
@@ -143,14 +146,15 @@ export async function startAttempt(db: Queryable, scan: PendingScan, owner: stri
     return rows[0] ?? null;
 }
 
-// An admitted worker wrote its comment after a duplicate closed the scan as failed, and then hit
-// an error. Reopen the scan so the comment is corrected. The limit on starts still applies.
-export async function reopenForRepair(db: Queryable, scan: PendingScan): Promise<void> {
-    await db.query(`UPDATE secret_scans s SET status = 'pending', attempt_owner = $4, attempt_expires_at = now() + interval '2 minutes', detail = NULL, finished_at = NULL
-        FROM pull_request_warnings w WHERE s.repository_github_id = $1 AND s.pull_request_number = $2 AND s.head_sha = $3
-          AND s.status = 'failed' AND s.requests = $5 AND w.repository_github_id = s.repository_github_id
-          AND w.pull_request_number = s.pull_request_number AND w.marker = $6 AND w.updating AND w.state = 'posted'`,
-        [...keyOf(scan), scan.owner, scan.requests, SECRET_ADVISORY_MARKER]);
+// A duplicate that ran out of budget closed this scan while its first worker was still running.
+// "failed" does not mean the comparison is wrong, so that worker may take the scan back. Commit this
+// before it publishes, so a crash after the write leaves pending work instead of a closed scan.
+export async function resumeFailed(client: pg.PoolClient, scan: PendingScan): Promise<boolean> {
+    const resumed = await client.query(`UPDATE secret_scans SET status = 'pending', detail = NULL, finished_at = NULL,
+          attempt_owner = $5, attempt_expires_at = now() + interval '2 minutes'
+        WHERE repository_github_id = $1 AND pull_request_number = $2 AND head_sha = $3 AND status = 'failed' AND requests = $4`,
+        [...keyOf(scan), scan.requests, scan.owner]);
+    return resumed.rowCount === 1;
 }
 
 // Let the next attempt start without waiting for the claim to expire.
@@ -160,15 +164,23 @@ export async function releaseAttempt(db: Queryable, scan: PendingScan): Promise<
         [...keyOf(scan), scan.owner]);
 }
 
+// Remember that GitHub has shown the requested base, for whichever worker continues this scan.
+export async function confirmBase(db: Queryable, scan: PendingScan): Promise<void> {
+    await db.query(`UPDATE secret_scans SET confirmed_base_sha = requested_base_sha
+        WHERE repository_github_id = $1 AND pull_request_number = $2 AND head_sha = $3
+          AND status = 'pending' AND requests = $4 AND attempt_owner = $5`, [...keyOf(scan), scan.requests, scan.owner]);
+}
+
 // Record a retarget that GitHub reported after confirming the requested base. Runs outside the
 // worker's transaction, so the rollback that follows cannot erase it. A worker that lost its claim
 // must not redirect the one that replaced it.
-export async function moveRequestedBase(db: Queryable, scan: PendingScan, baseSha: string): Promise<void> {
-    await db.query(`UPDATE secret_scans SET requested_base_sha = $5
+export async function moveRequestedBase(db: Queryable, scan: PendingScan, baseSha: string): Promise<boolean> {
+    const moved = await db.query(`UPDATE secret_scans SET requested_base_sha = $5, confirmed_base_sha = $5
         WHERE repository_github_id = $1 AND pull_request_number = $2 AND head_sha = $3
           AND status = 'pending' AND requested_base_sha IS NOT DISTINCT FROM $4 AND requests = $6
           AND attempt_owner IS NOT DISTINCT FROM $7`,
         [...keyOf(scan), scan.requestedBaseSha, baseSha, scan.requests, scan.owner]);
+    return moved.rowCount === 1;
 }
 
 // Close a scan without a result. Returns false when a newer event asked for the same head meanwhile,
@@ -191,15 +203,26 @@ export async function lockPullRequest(client: pg.PoolClient, scan: SecretScanJob
         WHERE repository_github_id = $1 AND pull_request_number = $2 FOR NO KEY UPDATE`, [scan.repositoryId, scan.number]);
 }
 
+// Another worker's slow GitHub calls hold the PR lock. Waiting here would occupy a webhook slot that
+// other repositories need, so give up quickly and let the queue try this delivery again.
+export class ScanBusyError extends Error {}
+
+async function lockForEvent(client: pg.PoolClient, scan: SecretScanJob): Promise<void> {
+    await client.query("SET LOCAL lock_timeout = '500ms'");
+    await lockPullRequest(client, scan).catch((error: { code?: string }) => {
+        throw error.code === "55P03" ? new ScanBusyError() : error; // lock_not_available
+    });
+    await client.query("SET LOCAL lock_timeout TO DEFAULT");
+}
+
 // Store counts only. The caller has confirmed that this head is still live.
 export async function completeScan(client: pg.PoolClient, scan: PendingScan, result: PullRequestScan, detail: string, baseSha: string): Promise<string | null> {
     // RETURNING identifies the delivery that owns the row at the instant of completion.
     // A newer event may have asked for another comparison meanwhile, so require the one scanned.
-    // The caller holds the row and has checked that a failed scan is still its own request.
     const { rows } = await client.query<{ delivery_id: string | null }>(
         `UPDATE secret_scans SET status = 'completed', finding_count = $4, skipped_files = $5, more_files = $6,
          complete = $7, detail = $8, base_sha = $9, finished_at = now()
-         WHERE repository_github_id = $1 AND pull_request_number = $2 AND head_sha = $3 AND status IN ('pending', 'failed')
+         WHERE repository_github_id = $1 AND pull_request_number = $2 AND head_sha = $3 AND status = 'pending'
            AND (requested_base_sha IS NULL OR requested_base_sha = $9) RETURNING delivery_id`,
         [...keyOf(scan), result.findings.length, result.skippedFiles, result.moreFiles, result.complete, detail, baseSha],
     );
@@ -250,10 +273,10 @@ async function recoverEdits(db: Queryable): Promise<void> {
           AND other.pull_request_number = s.pull_request_number AND other.status = 'pending')`, [SECRET_ADVISORY_MARKER, MAX_REPAIR_STARTS]);
 }
 
-// Reserve attempts beyond the budget only for a posted advisory awaiting reconciliation.
+// Reserve attempts beyond the budget only for an advisory that was, or may have been, posted and awaits reconciliation.
 export async function needsRepair(db: Queryable, scan: SecretScanJob): Promise<boolean> {
     const result = await db.query(`SELECT 1 FROM pull_request_warnings
-        WHERE repository_github_id = $1 AND pull_request_number = $2 AND marker = $3 AND updating AND state = 'posted'`,
+        WHERE repository_github_id = $1 AND pull_request_number = $2 AND marker = $3 AND updating AND state IN ('posted', 'sending')`,
         [scan.repositoryId, scan.number, SECRET_ADVISORY_MARKER]);
     return result.rowCount === 1;
 }

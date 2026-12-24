@@ -5,7 +5,7 @@ import type { SecretScanJob } from "../types/secret-scan.js";
 import { CommentRateLimitError, CommentRejectedError, installationDeadline } from "./pr-checks.js";
 import type { ScanClient } from "./scan-client.js";
 import { applyAdvisory, planAdvisory, UnconfirmedPostError, type AdvisoryResult } from "./secret-advisory-delivery.js";
-import { closeScan, completeScan, loadPendingScan, lockPullRequest, MAX_REPAIR_STARTS, moveRequestedBase, needsRepair, releaseAttempt, reopenForRepair, requestScan, trackEdit, startAttempt, type PendingScan } from "./secret-scan-store.js";
+import { closeScan, completeScan, confirmBase, loadPendingScan, lockPullRequest, MAX_REPAIR_STARTS, moveRequestedBase, needsRepair, releaseAttempt, requestScan, resumeFailed, trackEdit, startAttempt, type PendingScan } from "./secret-scan-store.js";
 import { SECRET_ADVISORY_MARKER } from "./secret-advisory.js";
 import { scanPullRequest } from "./secret-scanner.js";
 import { recordDeliveryWarning, withTransaction, type Queryable } from "./store.js";
@@ -108,8 +108,11 @@ async function runAttempt({ db, apiFor, enabled }: SecretScanDependencies, job: 
         if (before.kind !== "eligible") return await stop(before);
         // GitHub's reads can trail the event that asked for this comparison. Never complete an older one.
         if (scan.requestedBaseSha && before.live.baseSha !== scan.requestedBaseSha) {
-            return await stop({ kind: "outdated", detail: "pull request base changed" });
-        }
+            // Once a worker saw the requested base live, another one is a retarget that it could not record.
+            const follow = scan.confirmedBaseSha === scan.requestedBaseSha && await moveRequestedBase(db, scan, before.live.baseSha);
+            if (!follow) return await stop({ kind: "outdated", detail: "pull request base changed" });
+            scan = { ...scan, requestedBaseSha: before.live.baseSha };
+        } else if (scan.requestedBaseSha && !scan.confirmedBaseSha) await confirmBase(db, scan);
         // Once GitHub has confirmed the requested base, a different one is a later retarget.
         // Follow it on retry, once the rollback has released this transaction's row locks.
         const retargeted = (baseSha: string): never => {
@@ -130,7 +133,13 @@ async function runAttempt({ db, apiFor, enabled }: SecretScanDependencies, job: 
             await client.query("BEGIN");
             await lockPullRequest(client, scan);
             // A duplicate may have finished while this worker waited for the row lock.
-            const current = await loadPendingScan(client, job, scan);
+            let current = await loadPendingScan(client, job);
+            if (!current && await resumeFailed(client, scan)) {
+                await client.query("COMMIT");
+                await client.query("BEGIN");
+                await lockPullRequest(client, scan);
+                current = await loadPendingScan(client, job); // a newer event may have come in between
+            }
             if (!current) {
                 await client.query("COMMIT");
                 return { retry: false };
@@ -194,7 +203,6 @@ async function runAttempt({ db, apiFor, enabled }: SecretScanDependencies, job: 
     } catch (error) {
         // Access problems need a person, so stop. Everything else is retried within the budget.
         if (error instanceof CommentRejectedError) return close("blocked", error.message);
-        await reopenForRepair(db, scan);
         // A newer event may have set another requirement meanwhile. That one wins.
         if (retargetedTo) await moveRequestedBase(db, scan, retargetedTo);
         const retryAt = error instanceof CommentRateLimitError ? error.retryAt : undefined;

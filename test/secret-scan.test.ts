@@ -40,7 +40,7 @@ async function cleanUp() {
   await pool.query("DELETE FROM repository_widget_visibility WHERE repository_github_id = $1", [REPO.id]);
   await pool.query("DELETE FROM repositories WHERE github_id = $1", [REPO.id]);
   await pool.query("DELETE FROM installation_comment_cooldowns WHERE installation_id = $1", [INSTALLATION]);
-  await pool.query("DELETE FROM pr_advisory_observations WHERE github_id = 7500100");
+  await pool.query("DELETE FROM pr_advisory_observations WHERE github_id IN (7500100, 7500101)");
   await pool.query("DELETE FROM webhook_deliveries WHERE delivery_id LIKE 'scan-test-%'");
 }
 
@@ -935,6 +935,97 @@ describe.skipIf(!up)("signed webhook -> secret scan", () => {
       expect(await scan(A)).toMatchObject({ status: "completed", base_sha: github.base, attempts: 7 });
       expect(github.comments[0].body).toContain(github.base.slice(0, 12));
       expect(github.comments).toHaveLength(1);
+    });
+
+    it("reconciles a comment when the process dies right after a late worker posted it", async () => {
+      await stack.scanWorker.pause();
+      await stack.deliver();
+      await pool.query("UPDATE secret_scans SET attempts = 4 WHERE repository_github_id = $1", [REPO.id]);
+      let taken = false;
+      let posted!: () => void;
+      let release!: () => void;
+      const written = new Promise<void>((resolve) => { posted = resolve; });
+      const held = new Promise<void>((resolve) => { release = resolve; });
+      github.intercept = async (request) => {
+        if (!request.includes("/compare/") || taken) return;
+        taken = true;
+        await expireClaim();
+        await run(); // closes the scan as failed
+      };
+      github.afterWrite = async () => { github.afterWrite = undefined; posted(); await held; };
+      const dead = run().catch(() => {});
+      try {
+        await written;
+        // The process is gone: its transaction ends and its claim runs out, with no cleanup code.
+        await pool.query(`SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE state = 'idle in transaction'
+          AND datname = current_database() AND query = 'SELECT 1 /* secret advisory lock */'`);
+        await expireClaim();
+        expect((await scan(A)).status).toBe("pending");
+        github.base = B; // and the PR was retargeted meanwhile
+        expect(await run()).toEqual({ retry: false });
+        expect(await scan(A)).toMatchObject({ status: "completed", base_sha: B });
+        expect(github.comments).toHaveLength(1);
+        expect(github.comments[0].body).toContain(B.slice(0, 12));
+      } finally {
+        release();
+        await dead;
+      }
+    });
+
+    it("follows a retarget that the worker which confirmed the base could not record", async () => {
+      await stack.scanWorker.pause();
+      await stack.deliver();
+      github.intercept = (request) => { if (request.includes("/compare/")) throw new Error("offline"); };
+      expect(await run()).toMatchObject({ retry: true });
+      github.intercept = undefined;
+      github.base = B;
+      expect(await run()).toEqual({ retry: false });
+      expect(await scan(A)).toMatchObject({ status: "completed", base_sha: B, attempts: 2 });
+    });
+
+    it("moves a pending scan to the new base when the retarget event arrives first", async () => {
+      await stack.scanWorker.pause();
+      await stack.deliver();
+      github.base = B;
+      await stack.deliver({ action: "edited", previousBase: "d".repeat(40), updatedAt: "2026-04-02T00:00:00Z" });
+      expect(await scan(A)).toMatchObject({ status: "pending", requested_base_sha: B });
+      expect(await run()).toEqual({ retry: false });
+      expect(await scan(A)).toMatchObject({ status: "completed", base_sha: B });
+    });
+
+    it.each(["edited", "reopened"])("gives a comparison that a newer %s event brings its own retry budget", async (action) => {
+      await stack.scanWorker.pause();
+      await stack.deliver();
+      await pool.query("UPDATE secret_scans SET attempts = 4 WHERE repository_github_id = $1", [REPO.id]);
+      github.intercept = async (request) => {
+        if (!request.includes("/compare/")) return;
+        github.intercept = undefined;
+        github.base = B;
+        await stack.deliver({ action, previousBase: "d".repeat(40), updatedAt: "2026-04-02T00:00:00Z" });
+      };
+      expect(await run()).toMatchObject({ retry: true }); // the fifth attempt read the old comparison
+      expect(github.comments).toEqual([]);
+      expect(await run()).toEqual({ retry: false });
+      expect(await scan(A)).toMatchObject({ status: "completed", base_sha: B, attempts: 1 });
+    });
+
+    it("keeps webhook slots free while a scan is publishing", async () => {
+      await stack.scanWorker.pause();
+      await stack.deliver();
+      const publishing = await pool.connect();
+      let blocked: Array<Promise<string>> = [];
+      try {
+        await publishing.query("BEGIN");
+        await publishing.query("SELECT 1 FROM secret_scan_pull_requests WHERE repository_github_id = $1 FOR UPDATE", [REPO.id]);
+        blocked = Array.from({ length: 5 }, () => stack.deliver({ action: "reopened" })); // as many as the worker has slots
+        await new Promise((resolve) => setTimeout(resolve, 200));
+        await stack.deliver({ number: 6, prId: 7_500_101 });
+        expect((await pool.query("SELECT 1 FROM webhook_deliveries WHERE delivery_id LIKE 'scan-test-%' AND processed_at IS NULL")).rowCount).toBe(5);
+      } finally {
+        await publishing.query("COMMIT");
+        publishing.release();
+        await Promise.all(blocked);
+      }
     });
 
     it.each([

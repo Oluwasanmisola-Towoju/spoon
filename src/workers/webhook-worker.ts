@@ -4,7 +4,7 @@ import { createRedisConnection } from "../queue/connections.js";
 import { WEBHOOK_QUEUE_NAME } from "../queue/webhook-queue.js";
 import { PermanentWebhookError, processWebhook } from "../services/webhook-handlers.js";
 import { WarningProcessingError, type WarningResult } from "../services/pr-checks.js";
-import type { ScanDispatcher } from "../services/secret-scan-store.js";
+import { ScanBusyError, type ScanDispatcher } from "../services/secret-scan-store.js";
 import { recordDeliveryWarning, withTransaction } from "../services/store.js";
 import type { WebhookJob } from "../types/webhook.js";
 import type { PullRequestChecker } from "../services/pr-checker.js";
@@ -35,6 +35,8 @@ export function createWebhookWorker(db: pg.Pool, redisUrl: string, options: Work
         options.queueName ?? WEBHOOK_QUEUE_NAME,
         async (job, token) => {
             let ingested = false;
+            // Waiting for a busy scan is not a failure, so those starts do not use up the retry budget.
+            const starts = job.attemptsStarted - (job.data.scanWaits ?? 0);
             try {
                 // Ingestion commits once per delivery, even when the advisory is retried.
                 const outcome = await processWebhook(db, job.data, { scanSecrets: options.scans?.enabled() });
@@ -52,7 +54,7 @@ export function createWebhookWorker(db: pg.Pool, redisUrl: string, options: Work
                     const result: WarningResult = await options.checker?.(job.data.payload, job.data.deliveryId)
                         ?? { status: "skipped", detail: "GitHub App not configured" };
                     // Count starts because moving a job to delayed does not increment attemptsMade.
-                    const exhausted = result.retry && job.attemptsStarted >= (job.opts.attempts ?? 1);
+                    const exhausted = result.retry && starts >= (job.opts.attempts ?? 1);
                     const status = exhausted && result.status === "deferred" ? "failed" : result.status;
                     const detail = exhausted ? `${result.detail} (retry budget exhausted)` : result.detail;
                     await recordOutcome(job.data.deliveryId, result.warning, status, detail);
@@ -60,7 +62,7 @@ export function createWebhookWorker(db: pg.Pool, redisUrl: string, options: Work
                     if (result.retry) {
                         // Reuse the queue's configured policy while honoring GitHub's absolute deadline.
                         const policy = Backoffs.normalize(job.opts.backoff ?? 0);
-                        const backoff = policy ? await Backoffs.calculate(policy, job.attemptsStarted, new Error(detail), job) : 0;
+                        const backoff = policy ? await Backoffs.calculate(policy, starts, new Error(detail), job) : 0;
                         await job.moveToDelayed(Math.max(Date.now() + (backoff ?? 0), result.retryAt ?? 0), token);
                         throw new DelayedError();
                     }
@@ -70,13 +72,18 @@ export function createWebhookWorker(db: pg.Pool, redisUrl: string, options: Work
             }
             catch (error) {
                 // Keep backend diagnostics and payload values out of BullMQ, PostgreSQL, and logs.
+                if (error instanceof ScanBusyError) {
+                    await job.updateData({ ...job.data, scanWaits: (job.data.scanWaits ?? 0) + 1 });
+                    await job.moveToDelayed(Date.now() + 1_000, token);
+                    throw new DelayedError();
+                }
                 if (error instanceof DelayedError || error instanceof PermanentWarningError) throw error;
                 const permanent = error instanceof PermanentWebhookError;
                 const detail = ingested ? "Advisory processing failed" : permanent ? error.message : "Webhook processing failed";
                 try {
                     // Await failure recording before BullMQ can start a retry that clears the error.
                     if (ingested) {
-                        const exhausted = job.attemptsStarted >= (job.opts.attempts ?? 1);
+                        const exhausted = starts >= (job.opts.attempts ?? 1);
                         const warning = error instanceof WarningProcessingError ? error.warning : undefined;
                         await recordOutcome(job.data.deliveryId, warning, exhausted ? "failed" : "deferred", detail);
                     } else await db.query(
